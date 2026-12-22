@@ -1,0 +1,10 @@
+{
+  "id": "stonepress",
+  "name": "StonePress",
+  "version": "1.0.0",
+  "minAppVersion": "1.6.6",
+  "description": "Compress images, videos, and audio in your vault with smart skip, safe backups, and automatic link updates.",
+  "author": "zexorion",
+  "authorUrl": "https://github.com/zexorion",
+  "isDesktopOnly": true
+}
