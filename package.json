@@ -1,6 +1,6 @@
 {
   "name": "stonepress",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Compress images, videos, and audio in your Obsidian vault.",
   "main": "main.js",
   "scripts": {

@@ -5,6 +5,43 @@ import * as path from "path";
 import { MediaType, StonePressSettings, VideoEncoder } from "../types";
 import { EngineOutput } from "./canvas-engine";
 
+interface NodeReadable {
+  on(event: "data", listener: (chunk: Uint8Array) => void): void;
+}
+
+interface NodeChildProcess {
+  stdout: NodeReadable;
+  stderr: NodeReadable;
+  kill(signal?: string): boolean;
+  on(event: "error", listener: (err: unknown) => void): void;
+  on(event: "close", listener: (code: number | null) => void): void;
+}
+
+type NodeSpawnFn = (
+  command: string,
+  args: string[],
+  options: { windowsHide: boolean }
+) => NodeChildProcess;
+
+interface NodeFsPromises {
+  mkdtemp(prefix: string): Promise<string>;
+  readFile(filePath: string): Promise<Uint8Array>;
+  rm(targetPath: string, options: { recursive: boolean; force: boolean }): Promise<void>;
+}
+
+interface NodeOs {
+  tmpdir(): string;
+}
+
+interface NodePath {
+  join(...paths: string[]): string;
+}
+
+const nodeSpawn = spawn as unknown as NodeSpawnFn;
+const nodeFs = fs as unknown as NodeFsPromises;
+const nodeOs = os as unknown as NodeOs;
+const nodePath = path as unknown as NodePath;
+
 export interface FfmpegTestResult {
   ok: boolean;
   version?: string;
@@ -29,7 +66,8 @@ function runProcess(
   signal?: AbortSignal
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, { windowsHide: true });
+    const child = nodeSpawn(binary, args, { windowsHide: true });
+    const decoder = new TextDecoder();
     let stdout = "";
     let stderr = "";
 
@@ -46,20 +84,20 @@ function runProcess(
       signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
+    child.stdout.on("data", (chunk: Uint8Array) => {
+      stdout += decoder.decode(chunk, { stream: true });
     });
 
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
+    child.stderr.on("data", (chunk: Uint8Array) => {
+      stderr += decoder.decode(chunk, { stream: true });
     });
 
-    child.on("error", (err) => {
+    child.on("error", (err: unknown) => {
       signal?.removeEventListener("abort", onAbort);
-      reject(err);
+      reject(err instanceof Error ? err : new Error(String(err)));
     });
 
-    child.on("close", (code) => {
+    child.on("close", (code: number | null) => {
       signal?.removeEventListener("abort", onAbort);
       resolve({ code: code ?? -1, stdout, stderr });
     });
@@ -171,6 +209,12 @@ function buildAudioArgs(
   return args;
 }
 
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
 export async function compressWithFfmpeg(
   inputDiskPath: string,
   sourceExtension: string,
@@ -192,8 +236,8 @@ export async function compressWithFfmpeg(
     targetExtension = "mp3";
   }
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "stonepress-"));
-  const outputPath = path.join(tmpDir, `output.${targetExtension}`);
+  const tmpDir = await nodeFs.mkdtemp(nodePath.join(nodeOs.tmpdir(), "stonepress-"));
+  const outputPath = nodePath.join(tmpDir, `output.${targetExtension}`);
 
   try {
     if (mediaType === "video") {
@@ -224,9 +268,8 @@ export async function compressWithFfmpeg(
 
         const res = await runProcess(binary, args, signal);
         if (res.code === 0) {
-          const buf = await fs.readFile(outputPath);
-          const data = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-          return { data, targetExtension };
+          const buf = await nodeFs.readFile(outputPath);
+          return { data: toArrayBuffer(buf), targetExtension };
         }
         lastError = res.stderr.trim() || `FFmpeg exited with code ${res.code}`;
         if (signal?.aborted) {
@@ -256,10 +299,9 @@ export async function compressWithFfmpeg(
       throw new Error(res.stderr.trim() || `FFmpeg exited with code ${res.code}`);
     }
 
-    const buf = await fs.readFile(outputPath);
-    const data = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    return { data, targetExtension };
+    const buf = await nodeFs.readFile(outputPath);
+    return { data: toArrayBuffer(buf), targetExtension };
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    await nodeFs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }
