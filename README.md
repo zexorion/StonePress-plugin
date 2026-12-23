@@ -28,10 +28,6 @@ StonePress compresses images, videos, and audio directly inside your Obsidian va
 3. Copy the three downloaded files into that folder.
 4. Reload Obsidian and enable StonePress from **Settings → Community plugins**.
 
-<p align="center">
-  <img src="https://img.shields.io/github/downloads/zexorion/StonePress-plugin/total?style=flat-square&color=A3BE8C&label=manual%20downloads" alt="Manual Downloads">
-</p>
-
 ## <img src="assets/bonefire.gif" width="40"> Features
 
 **Flexible Compression Scopes**
