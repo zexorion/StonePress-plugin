@@ -3,7 +3,13 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 import { MediaType, StonePressSettings, VideoEncoder } from "../types";
-import { EngineOutput } from "./canvas-engine";
+
+export interface FfmpegDiskOutput {
+  outputPath: string;
+  targetExtension: string;
+  sizeBytes: number;
+  cleanup: () => Promise<void>;
+}
 
 interface NodeReadable {
   on(event: "data", listener: (chunk: Uint8Array) => void): void;
@@ -25,7 +31,7 @@ type NodeSpawnFn = (
 
 interface NodeFsPromises {
   mkdtemp(prefix: string): Promise<string>;
-  readFile(filePath: string): Promise<Uint8Array>;
+  stat(filePath: string): Promise<{ size: number }>;
   rm(targetPath: string, options: { recursive: boolean; force: boolean }): Promise<void>;
 }
 
@@ -209,19 +215,13 @@ function buildAudioArgs(
   return args;
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy.buffer;
-}
-
 export async function compressWithFfmpeg(
   inputDiskPath: string,
   sourceExtension: string,
   mediaType: MediaType,
   settings: StonePressSettings,
   signal?: AbortSignal
-): Promise<EngineOutput> {
+): Promise<FfmpegDiskOutput> {
   const binary = resolveFfmpegBinary(settings.ffmpegPath);
   const srcExt = sourceExtension.toLowerCase();
 
@@ -238,6 +238,8 @@ export async function compressWithFfmpeg(
 
   const tmpDir = await nodeFs.mkdtemp(nodePath.join(nodeOs.tmpdir(), "stonepress-"));
   const outputPath = nodePath.join(tmpDir, `output.${targetExtension}`);
+  const cleanup = () =>
+    nodeFs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
 
   try {
     if (mediaType === "video") {
@@ -268,8 +270,13 @@ export async function compressWithFfmpeg(
 
         const res = await runProcess(binary, args, signal);
         if (res.code === 0) {
-          const buf = await nodeFs.readFile(outputPath);
-          return { data: toArrayBuffer(buf), targetExtension };
+          const fileStat = await nodeFs.stat(outputPath);
+          return {
+            outputPath,
+            targetExtension,
+            sizeBytes: fileStat.size,
+            cleanup,
+          };
         }
         lastError = res.stderr.trim() || `FFmpeg exited with code ${res.code}`;
         if (signal?.aborted) {
@@ -299,9 +306,15 @@ export async function compressWithFfmpeg(
       throw new Error(res.stderr.trim() || `FFmpeg exited with code ${res.code}`);
     }
 
-    const buf = await nodeFs.readFile(outputPath);
-    return { data: toArrayBuffer(buf), targetExtension };
-  } finally {
-    await nodeFs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    const fileStat = await nodeFs.stat(outputPath);
+    return {
+      outputPath,
+      targetExtension,
+      sizeBytes: fileStat.size,
+      cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
   }
 }

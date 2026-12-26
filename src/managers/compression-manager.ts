@@ -1,6 +1,13 @@
+import * as fs from "fs/promises";
 import { App, FileSystemAdapter, TFile, normalizePath } from "obsidian";
 import { compressImageWithCanvas } from "../engines/canvas-engine";
 import { compressWithFfmpeg } from "../engines/ffmpeg-engine";
+
+interface NodeFsCopy {
+  copyFile(src: string, dest: string): Promise<void>;
+}
+
+const nodeFs = fs as unknown as NodeFsCopy;
 import {
   BatchProgress,
   BatchSummary,
@@ -82,50 +89,93 @@ export class CompressionManager {
     }
 
     try {
-      const originalBytes = await this.app.vault.readBinary(file);
       const useCanvas = type === "image" && this.settings.imageEngine === "canvas";
 
-      const output = useCanvas
-        ? await compressImageWithCanvas(originalBytes, file.extension, this.settings)
-        : await compressWithFfmpeg(
-            this.getDiskPath(file),
-            file.extension,
-            type,
-            this.settings,
-            signal
-          );
+      if (useCanvas) {
+        const originalBytes = await this.app.vault.readBinary(file);
+        const output = await compressImageWithCanvas(
+          originalBytes,
+          file.extension,
+          this.settings
+        );
 
-      if (this.settings.skipIfLarger && output.data.byteLength >= originalBytes.byteLength) {
+        if (this.settings.skipIfLarger && output.data.byteLength >= originalBytes.byteLength) {
+          return {
+            file,
+            status: "skipped",
+            originalBytes: originalBytes.byteLength,
+            newBytes: originalBytes.byteLength,
+            reason: "Compressed file is not smaller",
+          };
+        }
+
+        const backupFolderLabel = await this.backupManager.backupOriginal(
+          file,
+          originalBytes
+        );
+
+        await this.app.vault.modifyBinary(file, output.data);
+
+        let newPath: string | undefined;
+        if (output.targetExtension.toLowerCase() !== file.extension.toLowerCase()) {
+          newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
+          await this.app.fileManager.renameFile(file, newPath);
+        }
+
         return {
           file,
-          status: "skipped",
+          status: "compressed",
           originalBytes: originalBytes.byteLength,
-          newBytes: originalBytes.byteLength,
-          reason: "Compressed file is not smaller",
+          newBytes: output.data.byteLength,
+          backupFolderLabel,
+          newPath,
         };
       }
 
-      const backupFolderLabel = await this.backupManager.backupOriginal(
-        file,
-        originalBytes
+      const inputDiskPath = this.getDiskPath(file);
+      const output = await compressWithFfmpeg(
+        inputDiskPath,
+        file.extension,
+        type,
+        this.settings,
+        signal
       );
 
-      await this.app.vault.modifyBinary(file, output.data);
+      try {
+        if (this.settings.skipIfLarger && output.sizeBytes >= originalSize) {
+          return {
+            file,
+            status: "skipped",
+            originalBytes: originalSize,
+            newBytes: originalSize,
+            reason: "Compressed file is not smaller",
+          };
+        }
 
-      let newPath: string | undefined;
-      if (output.targetExtension.toLowerCase() !== file.extension.toLowerCase()) {
-        newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
-        await this.app.fileManager.renameFile(file, newPath);
+        const backupFolderLabel = await this.backupManager.backupOriginalFromDisk(
+          file,
+          inputDiskPath
+        );
+
+        await nodeFs.copyFile(output.outputPath, inputDiskPath);
+
+        let newPath: string | undefined;
+        if (output.targetExtension.toLowerCase() !== file.extension.toLowerCase()) {
+          newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
+          await this.app.fileManager.renameFile(file, newPath);
+        }
+
+        return {
+          file,
+          status: "compressed",
+          originalBytes: originalSize,
+          newBytes: output.sizeBytes,
+          backupFolderLabel,
+          newPath,
+        };
+      } finally {
+        await output.cleanup();
       }
-
-      return {
-        file,
-        status: "compressed",
-        originalBytes: originalBytes.byteLength,
-        newBytes: output.data.byteLength,
-        backupFolderLabel,
-        newPath,
-      };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (message === "Cancelled" || signal?.aborted) {
