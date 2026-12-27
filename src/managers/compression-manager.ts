@@ -21,6 +21,7 @@ import {
   atomicWriteBufferToDisk,
 } from "./backup-manager";
 import { HistoryManager } from "./history-manager";
+import { renameFileAndSyncOpenEditors } from "./link-sync";
 
 interface NodeFsCopyOnly {
   copyFile(src: string, dest: string): Promise<void>;
@@ -204,7 +205,12 @@ export class CompressionManager {
           newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
           this.onInternalPathWrite?.(newPath);
           try {
-            await this.app.fileManager.renameFile(file, newPath);
+            await renameFileAndSyncOpenEditors(
+              this.app,
+              file,
+              previousPath,
+              newPath
+            );
           } catch (renameErr) {
             if (adapter instanceof FileSystemAdapter) {
               await atomicWriteBufferToDisk(
@@ -293,7 +299,12 @@ export class CompressionManager {
           newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
           this.onInternalPathWrite?.(newPath);
           try {
-            await this.app.fileManager.renameFile(file, newPath);
+            await renameFileAndSyncOpenEditors(
+              this.app,
+              file,
+              previousPath,
+              newPath
+            );
           } catch (renameErr) {
             if (rollbackDiskPath) {
               await atomicReplaceDiskFile(rollbackDiskPath, inputDiskPath).catch(

@@ -36,6 +36,10 @@ export {
   buildBackupFolderLabel,
 } from "../src/managers/backup-manager";
 export { HistoryManager } from "../src/managers/history-manager";
+export {
+  flushOpenMarkdownEditors,
+  renameFileAndSyncOpenEditors,
+} from "../src/managers/link-sync";
 export { CompressionManager } from "../src/managers/compression-manager";
 export { SelectionModal } from "../src/ui/modals/selection-modal";
 export { RecompressModal } from "../src/ui/modals/recompress-modal";

@@ -17,6 +17,7 @@ import {
   CompressionQueueHandle,
 } from "./managers/compression-manager";
 import { HistoryManager } from "./managers/history-manager";
+import { flushOpenMarkdownEditors } from "./managers/link-sync";
 import { MediaScanner } from "./scanners/media-scanner";
 import { StonePressSettingTab } from "./settings/settings-tab";
 import {
@@ -688,6 +689,8 @@ export default class StonePressPlugin extends Plugin {
       return;
     }
 
+    await flushOpenMarkdownEditors(this.app);
+
     const scanner = new MediaScanner(this.app, this.settings);
     const items = await scanner.scanNote(activeFile);
 
@@ -837,7 +840,7 @@ export default class StonePressPlugin extends Plugin {
         if (now - this.lastAutoPngTipNoticeAt > AUTO_PNG_TIP_COOLDOWN_MS) {
           this.lastAutoPngTipNoticeAt = now;
           new Notice(
-            'StonePress: Skipped PNG (not smaller). Tip: Enable "Convert JPG and PNG to WebP" in StonePress settings to shrink PNG files.',
+            'StonePress: Skipped PNG (not smaller). Tip: Enable "Convert JPG and PNG to WebP".',
             7000
           );
         }
@@ -891,9 +894,7 @@ export default class StonePressPlugin extends Plugin {
       (summary.skippedPngNotSmaller ?? 0) > 0 &&
       !this.settings.convertImagesToWebp
     ) {
-      lines.push(
-        'Tip: Enable "Convert JPG and PNG to WebP" in StonePress settings to shrink PNG files.'
-      );
+      lines.push('Tip: Enable "Convert JPG and PNG to WebP".');
     }
 
     new Notice(lines.join("\n"), 10000);

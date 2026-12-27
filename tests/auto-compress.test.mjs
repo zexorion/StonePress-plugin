@@ -354,7 +354,11 @@ describe("Auto-compress on paste/drop (v1.3.0)", () => {
       await plugin.runCompressionBatch([{ file: png, type: "image", size: png.stat.size }], { silent: true });
       assert.strictEqual(obsidian.Notice.history.length, 1);
       assert(obsidian.Notice.history[0].includes("Skipped PNG (not smaller)"));
-      assert(obsidian.Notice.history[0].includes("Convert JPG and PNG to WebP"));
+      assert(
+        obsidian.Notice.history[0].includes(
+          'Tip: Enable "Convert JPG and PNG to WebP".'
+        )
+      );
 
       // Second skipped PNG right away is rate-limited (no spam)
       await plugin.runCompressionBatch([{ file: png, type: "image", size: png.stat.size }], { silent: true });

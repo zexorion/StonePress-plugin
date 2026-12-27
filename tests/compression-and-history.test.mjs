@@ -395,7 +395,7 @@ describe("Atomic replacement, rollback, & safe history recording", () => {
       plugin.showSummaryNotice(sum1);
       assert.strictEqual(obsidian.Notice.history.length, 1);
       assert(obsidian.Notice.history[0].includes("Skipped: 1 (not smaller)"));
-      assert(obsidian.Notice.history[0].includes('Convert JPG and PNG to WebP'));
+      assert(obsidian.Notice.history[0].includes('Tip: Enable "Convert JPG and PNG to WebP".'));
 
       // Multiple skip reasons -> "Skipped: 2 (1 not smaller, 1 animated)"
       const sum2 = await cm.compressBatch([

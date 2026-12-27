@@ -2,6 +2,10 @@ const fs = require("fs");
 const fsp = require("fs/promises");
 const path = require("path");
 
+if (typeof globalThis.window === "undefined") {
+  globalThis.window = globalThis;
+}
+
 function normalizePath(p) {
   return String(p || "")
     .replace(/\\/g, "/")
@@ -466,10 +470,80 @@ function createMockApp(vaultRoot) {
 
   let layoutReady = true;
   const layoutReadyCallbacks = [];
+  const markdownLeaves = [];
+
+  function createMockEditor(initialContent) {
+    let buffer = String(initialContent ?? "");
+    const replaceRangeCalls = [];
+
+    function offsetToPos(offset) {
+      const clamped = Math.max(0, Math.min(offset, buffer.length));
+      const before = buffer.slice(0, clamped);
+      const lines = before.split("\n");
+      return {
+        line: lines.length - 1,
+        ch: lines[lines.length - 1].length,
+      };
+    }
+
+    function posToOffset(pos) {
+      const lines = buffer.split("\n");
+      let off = 0;
+      const targetLine = Math.max(0, Math.min(pos.line, lines.length - 1));
+      for (let i = 0; i < targetLine; i++) {
+        off += lines[i].length + 1;
+      }
+      return off + Math.max(0, Math.min(pos.ch, lines[targetLine].length));
+    }
+
+    return {
+      getValue() {
+        return buffer;
+      },
+      setValue(val) {
+        buffer = String(val);
+      },
+      offsetToPos,
+      posToOffset,
+      replaceRange(replacement, from, to) {
+        const start = posToOffset(from);
+        const end = to ? posToOffset(to) : start;
+        replaceRangeCalls.push({ replacement, from, to, start, end });
+        buffer = buffer.slice(0, start) + replacement + buffer.slice(end);
+      },
+      _replaceRangeCalls: replaceRangeCalls,
+    };
+  }
 
   const workspace = {
     getActiveFile() { return null; },
     on() { return {}; },
+    getLeavesOfType(type) {
+      return type === "markdown" ? [...markdownLeaves] : [];
+    },
+    _openMarkdownLeaf(file, initialEditorContent) {
+      const editor = createMockEditor(initialEditorContent);
+      const view = {
+        file,
+        editor,
+        saveCount: 0,
+        async save() {
+          view.saveCount++;
+          await adapter.write(file.path, editor.getValue());
+          const st = await adapter.stat(file.path);
+          if (st) {
+            file.stat.size = st.size;
+            file.stat.mtime = st.mtime;
+          }
+        },
+      };
+      const leaf = { view };
+      markdownLeaves.push(leaf);
+      return leaf;
+    },
+    _clearMarkdownLeaves() {
+      markdownLeaves.length = 0;
+    },
     onLayoutReady(cb) {
       if (layoutReady) {
         cb();
@@ -488,6 +562,7 @@ function createMockApp(vaultRoot) {
   };
 
   const metadataCache = {
+    resolvedLinks: {},
     getFirstLinkpathDest() { return null; },
   };
 

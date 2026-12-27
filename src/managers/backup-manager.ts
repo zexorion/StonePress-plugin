@@ -6,6 +6,7 @@ import * as path from "path";
 import { App, FileSystemAdapter, TFile, normalizePath } from "obsidian";
 import { StonePressSettings } from "../types";
 import type { HistoryManager } from "./history-manager";
+import { renameFileAndSyncOpenEditors } from "./link-sync";
 
 interface NodeFsSyncOps {
   existsSync(filePath: string): boolean;
@@ -544,7 +545,12 @@ export class BackupManager {
         );
         onInternalPathWrite?.(restoredPath);
         try {
-          await this.app.fileManager.renameFile(file, restoredPath);
+          await renameFileAndSyncOpenEditors(
+            this.app,
+            file,
+            previousPath,
+            restoredPath
+          );
           renamedFrom = previousPath;
         } catch (renameErr) {
           if (adapter instanceof FileSystemAdapter && rollbackDiskPath) {
