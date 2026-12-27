@@ -33,6 +33,13 @@ export interface StonePressSettings {
   audioMono: boolean;
   convertWavToMp3: boolean;
 
+  // Automation
+  autoCompressOnAdd: boolean;
+  autoCompressImages: boolean;
+  autoCompressVideos: boolean;
+  autoCompressAudio: boolean;
+  autoCompressDelayMs: number;
+
   // Backup & Safety
   enableBackup: boolean;
   backupFolder: string;

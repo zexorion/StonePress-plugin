@@ -309,7 +309,8 @@ export class BackupManager {
 
   async restoreOriginal(
     file: TFile,
-    historyManager?: HistoryManager
+    historyManager?: HistoryManager,
+    onInternalPathWrite?: (filePath: string) => void
   ): Promise<RestoreResult> {
     const match = await this.findBackupForFile(file);
     if (!match) {
@@ -321,6 +322,7 @@ export class BackupManager {
 
     const previousPath = normalizePath(file.path);
     const adapter = this.app.vault.adapter;
+    onInternalPathWrite?.(previousPath);
 
     if (adapter instanceof FileSystemAdapter) {
       const targetDiskPath = adapter.getFullPath(previousPath);
@@ -337,6 +339,7 @@ export class BackupManager {
         file,
         match.backupExtension
       );
+      onInternalPathWrite?.(restoredPath);
       await this.app.fileManager.renameFile(file, restoredPath);
       renamedFrom = previousPath;
     }

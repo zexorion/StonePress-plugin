@@ -1,11 +1,13 @@
 import {
   App,
+  FileSystemAdapter,
   FuzzySuggestModal,
   Notice,
   Plugin,
   TAbstractFile,
   TFile,
   TFolder,
+  normalizePath,
 } from "obsidian";
 import { DEFAULT_SETTINGS, formatBytes, getMediaType } from "./constants";
 import { detectFfmpegBinary } from "./engines/ffmpeg-engine";
@@ -63,6 +65,11 @@ class RestorePickerModal extends FuzzySuggestModal<RestoreCandidate> {
   }
 }
 
+const SUPPRESS_TTL_MS = 5000;
+const AUTO_FFMPEG_NOTICE_COOLDOWN_MS = 60000;
+const STABILITY_CHECK_MS = 100;
+const MAX_STABILITY_RETRIES = 3;
+
 export default class StonePressPlugin extends Plugin {
   settings!: StonePressSettings;
   historyManager!: HistoryManager;
@@ -73,6 +80,9 @@ export default class StonePressPlugin extends Plugin {
   private activeJob: CompressionQueueHandle | null = null;
   private progressModal: ProgressModal | null = null;
   private unloading = false;
+  private readonly pendingAutoTimers = new Map<string, number>();
+  private readonly suppressedPaths = new Map<string, number>();
+  private lastAutoFfmpegNoticeAt = 0;
 
   async onload(): Promise<void> {
     this.unloading = false;
@@ -159,10 +169,26 @@ export default class StonePressPlugin extends Plugin {
         }
       })
     );
+
+    // Register auto-compress create listener only after initial vault load completes
+    this.app.workspace.onLayoutReady(() => {
+      if (this.unloading) return;
+      this.registerEvent(
+        this.app.vault.on("create", (file: TAbstractFile) => {
+          this.handleVaultFileCreate(file);
+        })
+      );
+    });
   }
 
   onunload(): void {
     this.unloading = true;
+    for (const timerId of this.pendingAutoTimers.values()) {
+      window.clearTimeout(timerId);
+    }
+    this.pendingAutoTimers.clear();
+    this.suppressedPaths.clear();
+
     if (this.activeJob) {
       this.activeJob.cancel();
       this.activeJob = null;
@@ -330,6 +356,172 @@ export default class StonePressPlugin extends Plugin {
     return true;
   }
 
+  private suppressPath(filePath: string, durationMs = SUPPRESS_TTL_MS): void {
+    this.suppressedPaths.set(normalizePath(filePath), Date.now() + durationMs);
+  }
+
+  private isPathSuppressed(filePath: string): boolean {
+    const norm = normalizePath(filePath);
+    const expiresAt = this.suppressedPaths.get(norm);
+    if (expiresAt === undefined) {
+      return false;
+    }
+    if (Date.now() > expiresAt) {
+      this.suppressedPaths.delete(norm);
+      return false;
+    }
+    return true;
+  }
+
+  private isAutoCompressEnabledForType(type: MediaType): boolean {
+    switch (type) {
+      case "image":
+        return this.settings.autoCompressImages;
+      case "video":
+        return this.settings.autoCompressVideos;
+      case "audio":
+        return this.settings.autoCompressAudio;
+    }
+  }
+
+  private handleVaultFileCreate(file: TAbstractFile): void {
+    if (this.unloading || !this.settings.autoCompressOnAdd) {
+      return;
+    }
+    if (!(file instanceof TFile)) {
+      return;
+    }
+
+    const normPath = normalizePath(file.path);
+    if (this.isPathSuppressed(normPath)) {
+      return;
+    }
+    if (this.activeJob?.hasPath(normPath)) {
+      return;
+    }
+
+    const scanner = new MediaScanner(this.app, this.settings);
+    if (scanner.isExcluded(normPath)) {
+      return;
+    }
+
+    const mediaType = getMediaType(file.extension);
+    if (!mediaType || !this.isAutoCompressEnabledForType(mediaType)) {
+      return;
+    }
+
+    const delayMs = Math.min(
+      5000,
+      Math.max(300, Math.round(this.settings.autoCompressDelayMs || 1000))
+    );
+    this.scheduleAutoCompress(normPath, mediaType, delayMs, 0);
+  }
+
+  private scheduleAutoCompress(
+    filePath: string,
+    mediaType: MediaType,
+    delayMs: number,
+    stabilityRetries: number
+  ): void {
+    const existingTimer = this.pendingAutoTimers.get(filePath);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+    }
+
+    const timerId = window.setTimeout(() => {
+      this.pendingAutoTimers.delete(filePath);
+      void this.processAutoCompressCandidate(
+        filePath,
+        mediaType,
+        stabilityRetries
+      );
+    }, delayMs);
+
+    this.pendingAutoTimers.set(filePath, timerId);
+  }
+
+  private async processAutoCompressCandidate(
+    filePath: string,
+    mediaType: MediaType,
+    stabilityRetries: number
+  ): Promise<void> {
+    if (this.unloading || !this.settings.autoCompressOnAdd) {
+      return;
+    }
+    if (this.isPathSuppressed(filePath) || this.activeJob?.hasPath(filePath)) {
+      return;
+    }
+
+    const scanner = new MediaScanner(this.app, this.settings);
+    if (scanner.isExcluded(filePath)) {
+      return;
+    }
+
+    const abstractFile = this.app.vault.getAbstractFileByPath(filePath);
+    if (!(abstractFile instanceof TFile)) {
+      return;
+    }
+    if (!this.isAutoCompressEnabledForType(mediaType)) {
+      return;
+    }
+
+    const adapter = this.app.vault.adapter;
+    const stat1 = await adapter.stat(filePath);
+    const size1 = stat1?.size ?? abstractFile.stat.size;
+
+    if (size1 <= 0) {
+      if (stabilityRetries < MAX_STABILITY_RETRIES && !this.unloading) {
+        this.scheduleAutoCompress(
+          filePath,
+          mediaType,
+          Math.min(500, Math.max(200, this.settings.autoCompressDelayMs)),
+          stabilityRetries + 1
+        );
+      }
+      return;
+    }
+
+    let finalSize = size1;
+    if (adapter instanceof FileSystemAdapter) {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, STABILITY_CHECK_MS);
+      });
+      if (this.unloading) return;
+
+      const stat2 = await adapter.stat(filePath);
+      if (!stat2) return;
+      if (stat2.size !== size1) {
+        if (stabilityRetries < MAX_STABILITY_RETRIES) {
+          this.scheduleAutoCompress(
+            filePath,
+            mediaType,
+            Math.min(500, Math.max(200, this.settings.autoCompressDelayMs)),
+            stabilityRetries + 1
+          );
+        }
+        return;
+      }
+      finalSize = stat2.size;
+    }
+
+    const backupManager = new BackupManager(this.app, this.settings);
+    const lookup = await this.historyManager.lookup(abstractFile, backupManager);
+    await this.historyManager.saveIfDirty();
+    if (lookup.alreadyCompressed) {
+      return;
+    }
+
+    const item: MediaItem = {
+      file: abstractFile,
+      type: mediaType,
+      size: finalSize,
+      alreadyCompressed: false,
+      forceRecompress: false,
+    };
+
+    await this.runCompressionBatch([item], { silent: true });
+  }
+
   private async executeRestore(
     file: TFile,
     backupManager: BackupManager
@@ -337,7 +529,8 @@ export default class StonePressPlugin extends Plugin {
     try {
       const res = await backupManager.restoreOriginal(
         file,
-        this.historyManager
+        this.historyManager,
+        (writtenPath) => this.suppressPath(writtenPath)
       );
       if (!res.restored) {
         new Notice(res.reason ?? "No backup found for this file.");
@@ -534,12 +727,27 @@ export default class StonePressPlugin extends Plugin {
     );
   }
 
-  private async runCompressionBatch(items: MediaItem[]): Promise<void> {
+  private async runCompressionBatch(
+    items: MediaItem[],
+    options?: { silent?: boolean }
+  ): Promise<void> {
     if (items.length === 0) return;
+    const silent = Boolean(options?.silent);
 
     if (this.requiresFfmpeg(items)) {
       const binary = await detectFfmpegBinary(this.settings.ffmpegPath);
       if (!binary) {
+        if (silent) {
+          const now = Date.now();
+          if (now - this.lastAutoFfmpegNoticeAt > AUTO_FFMPEG_NOTICE_COOLDOWN_MS) {
+            this.lastAutoFfmpegNoticeAt = now;
+            new Notice(
+              "StonePress: FFmpeg not found — skipped auto-compressing video/audio. Open settings to install FFmpeg.",
+              6000
+            );
+          }
+          return;
+        }
         new FfmpegSetupModal(
           this.app,
           () => this.settings.ffmpegPath,
@@ -554,12 +762,14 @@ export default class StonePressPlugin extends Plugin {
     if (this.activeJob) {
       if (!this.activeJob.isCancelling()) {
         const added = this.activeJob.enqueue(items);
-        if (added === 0) {
-          new Notice("Selected file(s) are already in the compression queue.");
-        } else {
-          new Notice(
-            `Added ${added} ${added === 1 ? "file" : "files"} to compression queue.`
-          );
+        if (!silent) {
+          if (added === 0) {
+            new Notice("Selected file(s) are already in the compression queue.");
+          } else {
+            new Notice(
+              `Added ${added} ${added === 1 ? "file" : "files"} to compression queue.`
+            );
+          }
         }
         return;
       }
@@ -569,7 +779,8 @@ export default class StonePressPlugin extends Plugin {
     const manager = new CompressionManager(
       this.app,
       this.settings,
-      this.historyManager
+      this.historyManager,
+      (writtenPath) => this.suppressPath(writtenPath)
     );
     const job = manager.startQueue(items, (progress) => {
       this.handleJobProgress(progress);
@@ -577,7 +788,9 @@ export default class StonePressPlugin extends Plugin {
     this.activeJob = job;
 
     this.updateStatusBar(job.getProgress(), false);
-    this.openProgressModal();
+    if (!silent) {
+      this.openProgressModal();
+    }
 
     let summary: BatchSummary;
     try {
@@ -594,7 +807,9 @@ export default class StonePressPlugin extends Plugin {
     }
 
     if (!this.unloading) {
-      this.showSummaryNotice(summary);
+      if (!silent || summary.compressed > 0 || summary.failed > 0) {
+        this.showSummaryNotice(summary);
+      }
     }
   }
 

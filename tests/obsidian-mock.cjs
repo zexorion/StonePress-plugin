@@ -358,7 +358,7 @@ class Setting {
   setDesc() { return this; }
   setHeading() { return this; }
   addDropdown(cb) { cb({ addOption() { return this; }, setValue() { return this; }, onChange() { return this; } }); return this; }
-  addSlider(cb) { cb({ setLimits() { return this; }, setValue() { return this; }, onChange() { return this; } }); return this; }
+  addSlider(cb) { cb({ setLimits() { return this; }, setValue() { return this; }, setDynamicTooltip() { return this; }, onChange() { return this; } }); return this; }
   addText(cb) { cb({ setPlaceholder() { return this; }, setValue() { return this; }, onChange() { return this; } }); return this; }
   addTextArea(cb) { cb({ setPlaceholder() { return this; }, setValue() { return this; }, onChange() { return this; } }); return this; }
   addToggle(cb) { cb({ setValue() { return this; }, onChange() { return this; } }); return this; }
@@ -393,9 +393,21 @@ function createMockApp(vaultRoot) {
     walk(vaultRoot, "");
   }
 
+  const vaultListeners = new Map();
+
   const vault = {
     configDir: ".obsidian",
     adapter,
+    on(event, cb) {
+      if (!vaultListeners.has(event)) vaultListeners.set(event, new Set());
+      vaultListeners.get(event).add(cb);
+      return { event, cb };
+    },
+    _trigger(event, ...args) {
+      for (const cb of vaultListeners.get(event) || []) {
+        cb(...args);
+      }
+    },
     getFiles() {
       return Array.from(filesByPath.values());
     },
@@ -452,9 +464,27 @@ function createMockApp(vaultRoot) {
     },
   };
 
+  let layoutReady = true;
+  const layoutReadyCallbacks = [];
+
   const workspace = {
     getActiveFile() { return null; },
     on() { return {}; },
+    onLayoutReady(cb) {
+      if (layoutReady) {
+        cb();
+      } else {
+        layoutReadyCallbacks.push(cb);
+      }
+    },
+    _setLayoutReady(ready) {
+      layoutReady = ready;
+      if (ready) {
+        while (layoutReadyCallbacks.length > 0) {
+          layoutReadyCallbacks.shift()();
+        }
+      }
+    },
   };
 
   const metadataCache = {

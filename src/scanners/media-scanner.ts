@@ -11,7 +11,7 @@ export class MediaScanner {
     private readonly settings: StonePressSettings
   ) {}
 
-  private isExcluded(filePath: string): boolean {
+  isExcluded(filePath: string): boolean {
     const normalized = normalizePath(filePath);
     const excluded = [
       ...this.settings.excludeFolders,

@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/platform-desktop-informational?style=flat-square" alt="Platform">
 </p>
 
-StonePress compresses images, videos, and audio directly inside your Obsidian vault with smart skip, safe backups, hardware-accelerated video encoding, and automatic link updates.
+StonePress is an all-in-one local media compressor for Obsidian — shrink **images, videos, and audio / voice notes** right inside your vault without losing originals, breaking links, or uploading a single byte.
 
 ## <img src="assets/bonefire.gif" width="40"> Installation
 
@@ -30,49 +30,55 @@ StonePress compresses images, videos, and audio directly inside your Obsidian va
 
 ## <img src="assets/bonefire.gif" width="40"> Features
 
-**Flexible Compression Scopes**
-Compress media from the active note (both `![[embed]]` wikilinks and `![](...)` Markdown embeds), a specific folder, a single file via right-click in the File Explorer, or your entire vault in one batch.
+**All-in-One Local Media Compression**
+- **Images (`jpg`, `jpeg`, `png`, `webp`)** — built-in zero-dependency Canvas API or local FFmpeg, with optional max width/height resizing, JPG/PNG → WebP conversion, and automatic protection that skips animated WebP and APNG files so animations stay intact.
+- **Videos (`mp4`, `mov`, `mkv`, `webm`)** — local FFmpeg with hardware acceleration (`h264_nvenc`, `h264_videotoolbox`, `h264_vaapi` with automatic `/dev/dri/renderD*` detection), CPU `libx264` encoding, and native VP9 + Opus encoding for `.webm`.
+- **Audio & Voice Notes (`m4a`, `opus`, `mp3`, `wav`)** — per-format bitrates, optional mono downmix (great for voice recordings), and optional `.wav` → `.mp3` conversion.
 
-**Dual Compression Engine**
-- **Images (`jpg`, `jpeg`, `png`, `webp`)** — fast, zero-dependency Canvas API by default or local FFmpeg, with optional max width/height resizing and JPG/PNG to WebP conversion.
-- **Videos (`mp4`, `mov`, `mkv`, `webm`)** — local FFmpeg with automatic hardware encoder detection (`h264_nvenc`, `h264_videotoolbox`, `h264_vaapi`) and safe fallback to CPU (`libx264`).
-- **Audio (`m4a`, `opus`, `mp3`, `wav`)** — per-format bitrates, optional mono downmix, and optional `.wav` to `.mp3` conversion.
+**Safe by Design (Zero Data Loss)**
+- **Collision-Safe Backups** — originals are backed up before replacement using path-safe folder labels (`.trash/<Folder>_Org` / `.trash/<Parent__Child>_Org`), preserving your true pre-first-compression original even across re-compressions.
+- **One-Click Restore** — restore any backed-up file directly from the File Explorer right-click menu or Command Palette, automatically reversing format conversions (`WebP → PNG/JPG`, `MP3 → WAV`) and updating vault links, with a safety prompt if the file was edited after compression.
+- **Atomic Replacement & Skip-if-Larger** — files are written via sibling temp files and atomic renames (with rollback on rename failure), and originals are kept whenever compression does not reduce size.
 
-**Smart Skip & Safe Backups**
-Originals are backed up to `.trash/<ParentFolder>_Org` before replacement. Already-compressed files are skipped automatically, and files are never replaced if compression produces a larger result.
+**Smart Compression History**
+- Tracks compressed files in a lightweight local index (`.obsidian/plugins/stonepress/compressed-index.json`), so already-compressed files are still recognized even after you empty `.trash`.
+- Follows renamed or moved files via content hashing, detects external edits as new files, and guards against accidental double-compression with a dedicated re-compression confirmation modal and default-unchecked rows in batch selection.
+- Manage the index anytime in Settings with **Import from backups**, **Prune missing**, and **Clear history**.
 
-**Automatic Link Updates**
-When converting formats (such as `PNG/JPG → WebP` or `WAV → MP3`), StonePress uses Obsidian's File Manager to update every embed and link across your vault automatically.
-
-**Live Progress & Cancellation**
-Select exactly which files or media types to compress in a unified selection modal, monitor progress in real time, and cancel a batch at any point.
+**Smooth, Unobtrusive Workflow**
+- **Auto-Compress on Paste/Drop (opt-in)** — optionally compress newly pasted or dropped images, videos, or audio silently in the background after a configurable settle delay, with progress shown only in the status bar so writing is never interrupted.
+- **Single Sequential Background Queue** — minimize the progress window to Obsidian's bottom-right Status Bar, click the Status Bar to re-open live progress anytime, and queue additional files mid-run without spawning parallel FFmpeg jobs.
+- **Comfortable Selection UI** — spacious file list with media-type filters that preserve cross-type selections, `Hide already compressed` toggle, `Enter` key confirmation, and automatic link updates across your vault via Obsidian's File Manager.
+- **Smart FFmpeg Setup** — auto-detects FFmpeg across common macOS, Windows, and Linux install paths, and displays an OS- and distro-specific install guide with one-click Copy and **Re-check FFmpeg** if FFmpeg is missing.
 
 ## <img src="assets/bonefire.gif" width="40"> Requirements
 
 - **Images (Canvas API)** — works out of the box with no external dependencies.
-- **Videos, Audio, and FFmpeg image mode** — requires [FFmpeg](https://ffmpeg.org/) installed on your system (auto-detected from `PATH` or configured in **Settings → StonePress → FFmpeg binary path**).
+- **Videos, Audio, and FFmpeg image mode** — requires [FFmpeg](https://ffmpeg.org/) installed locally. StonePress auto-detects common install locations (Homebrew, WinGet, Scoop, Chocolatey, `/usr/bin`, `/snap/bin`, `~/.local/bin`) or lets you configure a custom path in **Settings → StonePress → FFmpeg binary path**.
 
 ## <img src="assets/bonefire.gif" width="40"> Configuration
 
-- **Image Engine & Quality** — switch between Canvas API and FFmpeg, adjust quality, set max dimensions, or enable automatic WebP conversion.
-- **Video Encoder & CRF** — choose `Auto` to prefer available hardware acceleration with automatic fallback to `libx264`, or pick an encoder manually and verify it with **Test FFmpeg**.
-- **Audio Bitrates** — customize bitrates per format, toggle mono downmix, and control `.wav` to `.mp3` conversion.
-- **Backup & Exclusions** — configure the backup folder, toggle smart skip, and exclude specific vault folders from scans.
+- **Images** — choose Canvas API or FFmpeg, set quality and max width/height, or enable JPG/PNG → WebP conversion.
+- **Videos** — configure FFmpeg path (with **Test FFmpeg**), encoder (`Auto`, `libx264`, `h264_nvenc`, `h264_vaapi`, `h264_videotoolbox`), optional VAAPI render device, CRF/QP quality, and video audio bitrate.
+- **Audio** — set M4A, Opus, and MP3 bitrates, toggle mono downmix for voice notes, and toggle `.wav` → `.mp3` conversion.
+- **Automation** — opt in to **Auto-compress new media files**, choose per-type toggles (Images, Videos, Audio), and tune the **Settle delay (ms)**.
+- **Backup and safety** — configure the backup folder, skip-if-larger, **Remember compressed files**, history maintenance tools (**Import from backups**, **Prune missing**, **Clear history**), and excluded folders.
 
-## <img src="assets/bonefire.gif" width="40"> Hotkeys
+## <img src="assets/bonefire.gif" width="40"> Commands & Hotkeys
 
-Configure these under **Settings → Hotkeys**:
+Configure hotkeys under **Settings → Hotkeys**:
 
-- **Compress media in active note** — scan and compress all media embedded in the current note.
+- **Compress media in active note** — scan and compress all media embedded in the current note (`![[embed]]` and `![](...)`).
 - **Compress media in current folder** — scan and compress media in the active note's folder.
 - **Compress media in vault** — batch-compress media across the entire vault.
+- **Restore original media file** — restore the active media file or pick a backed-up media file embedded in the active note.
 
-You can also right-click any folder or supported media file in the File Explorer to compress it directly.
+You can also right-click any folder or supported media file in the File Explorer to compress it directly, or right-click a backed-up media file to **Restore original from backup**.
 
 ## <img src="assets/bonefire.gif" width="40"> Safety & Privacy
 
-- **100% Local** — all compression runs locally on your machine using the built-in Canvas API or your local FFmpeg binary. No files or data are ever uploaded.
-- **Non-destructive by default** — originals are preserved in your configured backup directory (`.trash/<ParentFolder>_Org`) so you can restore any file at any time.
+- **100% Local** — all compression and hashing run locally on your machine via the built-in Canvas API or your local FFmpeg binary. No files or metadata ever leave your device.
+- **Non-destructive by default** — originals are preserved in your configured backup directory (`.trash/<Folder>_Org`) and remain intact even after you restore them.
 
 ## <img src="assets/bonefire.gif" width="40"> License
 

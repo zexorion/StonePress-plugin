@@ -325,6 +325,79 @@ export class StonePressSettingTab extends PluginSettingTab {
           })
       );
 
+    // Automation section
+    new Setting(containerEl).setName("Automation").setHeading();
+
+    new Setting(containerEl)
+      .setName("Auto-compress new media files")
+      .setDesc(
+        "Automatically compress pasted, dropped, or newly added media files silently in the background (progress appears in the status bar only)."
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.autoCompressOnAdd)
+          .onChange(async (value) => {
+            this.plugin.settings.autoCompressOnAdd = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Auto-compress images")
+      .setDesc("Include newly added images when auto-compress is enabled.")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.autoCompressImages)
+          .onChange(async (value) => {
+            this.plugin.settings.autoCompressImages = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Auto-compress videos")
+      .setDesc("Include newly added videos when auto-compress is enabled (requires FFmpeg).")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.autoCompressVideos)
+          .onChange(async (value) => {
+            this.plugin.settings.autoCompressVideos = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Auto-compress audio")
+      .setDesc("Include newly added audio files when auto-compress is enabled (requires FFmpeg).")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.autoCompressAudio)
+          .onChange(async (value) => {
+            this.plugin.settings.autoCompressAudio = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Settle delay (ms)")
+      .setDesc(
+        "Wait time before auto-compressing a newly added file so Obsidian can finish writing and indexing links (500 to 5000 ms)."
+      )
+      .addSlider((slider) =>
+        slider
+          .setLimits(500, 5000, 250)
+          .setValue(
+            Math.min(
+              5000,
+              Math.max(500, this.plugin.settings.autoCompressDelayMs)
+            )
+          )
+          .onChange(async (value) => {
+            this.plugin.settings.autoCompressDelayMs = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
     // Backup & Safety section
     new Setting(containerEl).setName("Backup and safety").setHeading();
 

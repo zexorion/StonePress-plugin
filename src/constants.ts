@@ -81,6 +81,12 @@ export const DEFAULT_SETTINGS: StonePressSettings = {
   audioMono: true,
   convertWavToMp3: true,
 
+  autoCompressOnAdd: false,
+  autoCompressImages: true,
+  autoCompressVideos: false,
+  autoCompressAudio: false,
+  autoCompressDelayMs: 1000,
+
   enableBackup: true,
   backupFolder: ".trash",
   skipIfAlreadyBackedUp: true,

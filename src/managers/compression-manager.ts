@@ -18,6 +18,7 @@ import { HistoryManager } from "./history-manager";
 
 export interface CompressionQueueHandle {
   enqueue(items: MediaItem[]): number;
+  hasPath(filePath: string): boolean;
   cancel(): void;
   getProgress(): BatchProgress;
   isCancelling(): boolean;
@@ -31,7 +32,8 @@ export class CompressionManager {
   constructor(
     private readonly app: App,
     private readonly settings: StonePressSettings,
-    historyManager?: HistoryManager
+    historyManager?: HistoryManager,
+    private readonly onInternalPathWrite?: (filePath: string) => void
   ) {
     this.backupManager = new BackupManager(app, settings);
     this.historyManager = historyManager ?? new HistoryManager(app, settings);
@@ -143,11 +145,13 @@ export class CompressionManager {
           originalBytes
         );
 
+        this.onInternalPathWrite?.(previousPath);
         await this.app.vault.modifyBinary(file, output.data);
 
         let newPath: string | undefined;
         if (output.targetExtension.toLowerCase() !== file.extension.toLowerCase()) {
           newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
+          this.onInternalPathWrite?.(newPath);
           try {
             await this.app.fileManager.renameFile(file, newPath);
           } catch (renameErr) {
@@ -212,11 +216,13 @@ export class CompressionManager {
           inputDiskPath
         );
 
+        this.onInternalPathWrite?.(previousPath);
         await atomicReplaceDiskFile(output.outputPath, inputDiskPath);
 
         let newPath: string | undefined;
         if (output.targetExtension.toLowerCase() !== file.extension.toLowerCase()) {
           newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
+          this.onInternalPathWrite?.(newPath);
           try {
             await this.app.fileManager.renameFile(file, newPath);
           } catch (renameErr) {
@@ -442,6 +448,10 @@ export class CompressionManager {
 
     return {
       enqueue,
+      hasPath: (filePath: string) => {
+        const norm = normalizePath(filePath);
+        return norm === activePath || pendingPaths.has(norm);
+      },
       cancel: () => controller.abort(),
       getProgress: () => ({ ...latestProgress }),
       isCancelling: () => controller.signal.aborted,
