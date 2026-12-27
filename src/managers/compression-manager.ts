@@ -1,7 +1,10 @@
-import * as fs from "fs/promises";
 import { App, FileSystemAdapter, TFile, normalizePath } from "obsidian";
 import { buildCompressionPreset } from "../constants";
-import { compressImageWithCanvas } from "../engines/canvas-engine";
+import {
+  compressImageWithCanvas,
+  isAnimatedWebp,
+  isApng,
+} from "../engines/canvas-engine";
 import { compressWithFfmpeg } from "../engines/ffmpeg-engine";
 import {
   BatchProgress,
@@ -10,14 +13,8 @@ import {
   MediaItem,
   StonePressSettings,
 } from "../types";
-import { BackupManager } from "./backup-manager";
+import { BackupManager, atomicReplaceDiskFile } from "./backup-manager";
 import { HistoryManager } from "./history-manager";
-
-interface NodeFsCopy {
-  copyFile(src: string, dest: string): Promise<void>;
-}
-
-const nodeFs = fs as unknown as NodeFsCopy;
 
 export interface CompressionQueueHandle {
   enqueue(items: MediaItem[]): number;
@@ -110,6 +107,21 @@ export class CompressionManager {
 
       if (useCanvas) {
         const originalBytes = await this.app.vault.readBinary(file);
+        const extLower = file.extension.toLowerCase();
+
+        if (
+          (extLower === "webp" && isAnimatedWebp(originalBytes)) ||
+          (extLower === "png" && isApng(originalBytes))
+        ) {
+          return {
+            file,
+            status: "skipped",
+            originalBytes: originalBytes.byteLength,
+            newBytes: originalBytes.byteLength,
+            reason: "Animated image skipped to preserve animation",
+          };
+        }
+
         const output = await compressImageWithCanvas(
           originalBytes,
           file.extension,
@@ -136,7 +148,14 @@ export class CompressionManager {
         let newPath: string | undefined;
         if (output.targetExtension.toLowerCase() !== file.extension.toLowerCase()) {
           newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
-          await this.app.fileManager.renameFile(file, newPath);
+          try {
+            await this.app.fileManager.renameFile(file, newPath);
+          } catch (renameErr) {
+            await this.app.vault
+              .modifyBinary(file, originalBytes)
+              .catch(() => undefined);
+            throw renameErr;
+          }
         }
 
         const preset = buildCompressionPreset(
@@ -144,12 +163,19 @@ export class CompressionManager {
           output.targetExtension,
           this.settings
         );
-        await this.historyManager.record(
-          file,
-          originalBytes.byteLength,
-          preset,
-          previousPath
-        );
+        try {
+          await this.historyManager.record(
+            file,
+            originalBytes.byteLength,
+            preset,
+            previousPath
+          );
+        } catch (histErr) {
+          console.warn(
+            "StonePress: failed to record compression history",
+            histErr
+          );
+        }
 
         return {
           file,
@@ -186,12 +212,28 @@ export class CompressionManager {
           inputDiskPath
         );
 
-        await nodeFs.copyFile(output.outputPath, inputDiskPath);
+        await atomicReplaceDiskFile(output.outputPath, inputDiskPath);
 
         let newPath: string | undefined;
         if (output.targetExtension.toLowerCase() !== file.extension.toLowerCase()) {
           newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
-          await this.app.fileManager.renameFile(file, newPath);
+          try {
+            await this.app.fileManager.renameFile(file, newPath);
+          } catch (renameErr) {
+            const backupMatch = await this.backupManager.findBackupForFile(file);
+            if (
+              backupMatch &&
+              this.app.vault.adapter instanceof FileSystemAdapter
+            ) {
+              const backupDiskPath = this.app.vault.adapter.getFullPath(
+                backupMatch.backupPath
+              );
+              await atomicReplaceDiskFile(backupDiskPath, inputDiskPath).catch(
+                () => undefined
+              );
+            }
+            throw renameErr;
+          }
         }
 
         const preset = buildCompressionPreset(
@@ -199,12 +241,19 @@ export class CompressionManager {
           output.targetExtension,
           this.settings
         );
-        await this.historyManager.record(
-          file,
-          originalSize,
-          preset,
-          previousPath
-        );
+        try {
+          await this.historyManager.record(
+            file,
+            originalSize,
+            preset,
+            previousPath
+          );
+        } catch (histErr) {
+          console.warn(
+            "StonePress: failed to record compression history",
+            histErr
+          );
+        }
 
         return {
           file,

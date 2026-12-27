@@ -1,6 +1,15 @@
-import { Notice, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
+import {
+  App,
+  FuzzySuggestModal,
+  Notice,
+  Plugin,
+  TAbstractFile,
+  TFile,
+  TFolder,
+} from "obsidian";
 import { DEFAULT_SETTINGS, formatBytes, getMediaType } from "./constants";
-import { BackupManager } from "./managers/backup-manager";
+import { detectFfmpegBinary } from "./engines/ffmpeg-engine";
+import { BackupManager, BackupMatch } from "./managers/backup-manager";
 import {
   CompressionManager,
   CompressionQueueHandle,
@@ -15,9 +24,44 @@ import {
   MediaType,
   StonePressSettings,
 } from "./types";
+import { FfmpegSetupModal } from "./ui/modals/ffmpeg-setup-modal";
 import { ProgressModal } from "./ui/modals/progress-modal";
 import { RecompressModal } from "./ui/modals/recompress-modal";
+import { RestoreConfirmModal } from "./ui/modals/restore-confirm-modal";
 import { SelectionModal } from "./ui/modals/selection-modal";
+
+interface RestoreCandidate {
+  file: TFile;
+  backup: BackupMatch;
+}
+
+class RestorePickerModal extends FuzzySuggestModal<RestoreCandidate> {
+  constructor(
+    app: App,
+    private readonly candidates: RestoreCandidate[],
+    private readonly onChoose: (candidate: RestoreCandidate) => void
+  ) {
+    super(app);
+    this.setPlaceholder("Select a backed-up media file to restore...");
+  }
+
+  getItems(): RestoreCandidate[] {
+    return this.candidates;
+  }
+
+  getItemText(item: RestoreCandidate): string {
+    const extNote =
+      item.backup.backupExtension.toLowerCase() !==
+      item.file.extension.toLowerCase()
+        ? ` -> .${item.backup.backupExtension}`
+        : "";
+    return `${item.file.path}${extNote} (${formatBytes(item.backup.backupSize)})`;
+  }
+
+  onChooseItem(item: RestoreCandidate): void {
+    this.onChoose(item);
+  }
+}
 
 export default class StonePressPlugin extends Plugin {
   settings!: StonePressSettings;
@@ -70,6 +114,14 @@ export default class StonePressPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "restore-original-media",
+      name: "Restore original media file",
+      callback: () => {
+        void this.restoreActiveOrNoteMedia();
+      },
+    });
+
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file: TAbstractFile) => {
         if (file instanceof TFolder) {
@@ -92,6 +144,17 @@ export default class StonePressPlugin extends Plugin {
                   void this.compressSingleFile(file, mediaType);
                 });
             });
+            const backupManager = new BackupManager(this.app, this.settings);
+            if (backupManager.hasBackupSync(file)) {
+              menu.addItem((item) => {
+                item
+                  .setTitle("Restore original from backup")
+                  .setIcon("rotate-ccw")
+                  .onClick(() => {
+                    void this.restoreSingleFile(file);
+                  });
+              });
+            }
           }
         }
       })
@@ -237,7 +300,147 @@ export default class StonePressPlugin extends Plugin {
       });
     }
 
+    await this.historyManager.saveIfDirty();
     return annotated;
+  }
+
+  private async isExternallyModified(file: TFile): Promise<boolean> {
+    const entry = this.historyManager.getEntry(file.path);
+    if (!entry) return false;
+
+    const diskStat = await this.app.vault.adapter.stat(file.path);
+    const currentSize = diskStat?.size ?? file.stat.size;
+    const currentMtime = diskStat?.mtime ?? file.stat.mtime;
+
+    if (entry.size === currentSize && entry.mtime === currentMtime) {
+      return false;
+    }
+
+    if (entry.size === currentSize) {
+      try {
+        const hash = await this.historyManager.computeFileHash(file.path);
+        if (hash === entry.hash) {
+          return false;
+        }
+      } catch {
+        // Fall through as modified
+      }
+    }
+
+    return true;
+  }
+
+  private async executeRestore(
+    file: TFile,
+    backupManager: BackupManager
+  ): Promise<void> {
+    try {
+      const res = await backupManager.restoreOriginal(
+        file,
+        this.historyManager
+      );
+      if (!res.restored) {
+        new Notice(res.reason ?? "No backup found for this file.");
+        return;
+      }
+
+      const sizeText =
+        res.restoredBytes !== undefined
+          ? ` (${formatBytes(res.restoredBytes)})`
+          : "";
+      const fromText = res.backupName ? ` from backup ${res.backupName}` : "";
+      new Notice(
+        `Restored original: ${res.restoredPath ?? file.path}${fromText}${sizeText}`
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      new Notice(`Failed to restore original: ${message}`, 8000);
+    }
+  }
+
+  private async restoreSingleFile(file: TFile): Promise<void> {
+    const backupManager = new BackupManager(this.app, this.settings);
+    const backup = await backupManager.findBackupForFile(file);
+
+    if (!backup) {
+      new Notice("No backup found for this file.");
+      return;
+    }
+
+    const hasHistoryEntry = Boolean(this.historyManager.getEntry(file.path));
+    const modified = hasHistoryEntry
+      ? await this.isExternallyModified(file)
+      : false;
+
+    if (modified) {
+      new RestoreConfirmModal(
+        this.app,
+        file,
+        backup,
+        (shouldRestore) => {
+          if (shouldRestore) {
+            void this.executeRestore(file, backupManager);
+          }
+        },
+        "modified"
+      ).open();
+      return;
+    }
+
+    if (!hasHistoryEntry || backup.isLegacyLocation) {
+      new RestoreConfirmModal(
+        this.app,
+        file,
+        backup,
+        (shouldRestore) => {
+          if (shouldRestore) {
+            void this.executeRestore(file, backupManager);
+          }
+        },
+        "legacy"
+      ).open();
+      return;
+    }
+
+    await this.executeRestore(file, backupManager);
+  }
+
+  private async restoreActiveOrNoteMedia(): Promise<void> {
+    const activeFile = this.app.workspace.getActiveFile();
+    if (!activeFile) {
+      new Notice("No active file found.");
+      return;
+    }
+
+    if (getMediaType(activeFile.extension)) {
+      await this.restoreSingleFile(activeFile);
+      return;
+    }
+
+    const scanner = new MediaScanner(this.app, this.settings);
+    const items = await scanner.scanNote(activeFile);
+    if (items.length === 0) {
+      new Notice("No supported media files found in this note.");
+      return;
+    }
+
+    const backupManager = new BackupManager(this.app, this.settings);
+    const candidates: RestoreCandidate[] = [];
+    for (const item of items) {
+      const backup = await backupManager.findBackupForFile(item.file);
+      if (backup) {
+        candidates.push({ file: item.file, backup });
+      }
+    }
+
+    if (candidates.length === 0) {
+      new Notice("No backed-up media files found in this note.");
+      return;
+    }
+
+    new RestorePickerModal(this.app, candidates, (chosen) => {
+      void this.restoreSingleFile(chosen.file);
+    }).open();
   }
 
   private async compressSingleFile(
@@ -322,8 +525,31 @@ export default class StonePressPlugin extends Plugin {
     }).open();
   }
 
+  private requiresFfmpeg(items: MediaItem[]): boolean {
+    return items.some(
+      (item) =>
+        item.type === "video" ||
+        item.type === "audio" ||
+        (item.type === "image" && this.settings.imageEngine === "ffmpeg")
+    );
+  }
+
   private async runCompressionBatch(items: MediaItem[]): Promise<void> {
     if (items.length === 0) return;
+
+    if (this.requiresFfmpeg(items)) {
+      const binary = await detectFfmpegBinary(this.settings.ffmpegPath);
+      if (!binary) {
+        new FfmpegSetupModal(
+          this.app,
+          () => this.settings.ffmpegPath,
+          () => {
+            void this.runCompressionBatch(items);
+          }
+        ).open();
+        return;
+      }
+    }
 
     if (this.activeJob) {
       if (!this.activeJob.isCancelling()) {

@@ -364,6 +364,78 @@
   pointer-events: none;
 }
 
+/* FFmpeg guided setup modal */
+.modal.stonepress-setup-modal-container {
+  width: min(580px, 92vw);
+  max-width: 600px;
+}
+
+.stonepress-command-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stonepress-command-label {
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  color: var(--text-normal);
+}
+
+.stonepress-command-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-m);
+  background-color: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.stonepress-command-code {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+  color: var(--text-normal);
+  user-select: text;
+}
+
+.stonepress-copy-btn {
+  flex-shrink: 0;
+}
+
+.stonepress-copy-btn.is-copied {
+  background-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.stonepress-command-note {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.stonepress-setup-status {
+  padding: 10px 14px;
+  border-radius: var(--radius-m);
+  background-color: rgba(var(--color-red-rgb), 0.1);
+  border: 1px solid rgba(var(--color-red-rgb), 0.3);
+  color: var(--text-error);
+  font-size: var(--font-ui-small);
+  line-height: 1.45;
+}
+
+.stonepress-setup-status.is-hidden {
+  display: none;
+}
+
 /* Settings history row buttons */
 .stonepress-history-setting .setting-item-control {
   flex-wrap: wrap;

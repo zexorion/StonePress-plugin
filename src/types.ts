@@ -22,6 +22,7 @@ export interface StonePressSettings {
   // Videos
   ffmpegPath: string;
   videoEncoder: VideoEncoder;
+  vaapiDevice: string;
   videoQuality: number;
   videoAudioBitrate: number;
 

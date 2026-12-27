@@ -5,6 +5,8 @@ export default defineConfig([
   globalIgnores([
     "node_modules",
     "dist",
+    ".test-dist",
+    "tests",
     "main.js",
     "esbuild.config.mjs",
     "eslint.config.mjs",

@@ -33,14 +33,22 @@ interface NodeFsPromises {
   mkdtemp(prefix: string): Promise<string>;
   stat(filePath: string): Promise<{ size: number }>;
   rm(targetPath: string, options: { recursive: boolean; force: boolean }): Promise<void>;
+  access(filePath: string, mode?: number): Promise<void>;
+  readdir(dirPath: string): Promise<string[]>;
 }
 
 interface NodeOs {
   tmpdir(): string;
+  homedir(): string;
+  platform(): string;
 }
 
 interface NodePath {
   join(...paths: string[]): string;
+}
+
+interface NodeProcessLike {
+  env?: Record<string, string | undefined>;
 }
 
 const nodeSpawn = spawn as unknown as NodeSpawnFn;
@@ -50,8 +58,10 @@ const nodePath = path as unknown as NodePath;
 
 export interface FfmpegTestResult {
   ok: boolean;
+  detectedPath?: string;
   version?: string;
   availableEncoders: string[];
+  vaapiStatus?: string;
   error?: string;
 }
 
@@ -61,9 +71,63 @@ const KNOWN_HW_ENCODERS: VideoEncoder[] = [
   "h264_vaapi",
 ];
 
+const DETECTABLE_ENCODERS: string[] = [
+  "libx264",
+  ...KNOWN_HW_ENCODERS,
+  "libvpx-vp9",
+  "libopus",
+];
+
 export function resolveFfmpegBinary(customPath: string): string {
   const trimmed = customPath.trim();
   return trimmed.length > 0 ? trimmed : "ffmpeg";
+}
+
+export function getCandidateFfmpegPaths(
+  platform?: string,
+  env?: Record<string, string | undefined>,
+  homeDir?: string
+): string[] {
+  const currentPlatform = platform ?? nodeOs.platform();
+  const procEnv =
+    env ??
+    (typeof process !== "undefined"
+      ? (process as unknown as NodeProcessLike).env ?? {}
+      : {});
+  const home = homeDir ?? nodeOs.homedir();
+
+  const candidates: string[] = ["ffmpeg"];
+
+  if (currentPlatform === "darwin") {
+    candidates.push(
+      "/opt/homebrew/bin/ffmpeg",
+      "/usr/local/bin/ffmpeg",
+      "/opt/local/bin/ffmpeg"
+    );
+  } else if (currentPlatform === "win32") {
+    candidates.push("C:\\ffmpeg\\bin\\ffmpeg.exe");
+    if (procEnv.LOCALAPPDATA) {
+      candidates.push(
+        `${procEnv.LOCALAPPDATA}\\Microsoft\\WinGet\\Links\\ffmpeg.exe`
+      );
+    }
+    const userProfile = procEnv.USERPROFILE || home;
+    if (userProfile) {
+      candidates.push(`${userProfile}\\scoop\\shims\\ffmpeg.exe`);
+    }
+    candidates.push("C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe");
+  } else if (currentPlatform === "linux") {
+    candidates.push(
+      "/usr/bin/ffmpeg",
+      "/usr/local/bin/ffmpeg",
+      "/snap/bin/ffmpeg"
+    );
+    if (home) {
+      candidates.push(nodePath.join(home, ".local", "bin", "ffmpeg"));
+    }
+  }
+
+  return Array.from(new Set(candidates));
 }
 
 function runProcess(
@@ -110,41 +174,209 @@ function runProcess(
   });
 }
 
-export async function testFfmpeg(customPath: string): Promise<FfmpegTestResult> {
-  const binary = resolveFfmpegBinary(customPath);
+async function probeFfmpegVersion(
+  binary: string
+): Promise<{ ok: boolean; version?: string; error?: string }> {
   try {
     const verRes = await runProcess(binary, ["-version"]);
     if (verRes.code !== 0) {
       return {
         ok: false,
-        availableEncoders: [],
         error: verRes.stderr.trim() || `FFmpeg exited with code ${verRes.code}`,
       };
     }
+    const firstLine =
+      verRes.stdout.split(/\r?\n/)[0]?.trim() ?? "FFmpeg detected";
+    return { ok: true, version: firstLine };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: message };
+  }
+}
 
-    const firstLine = verRes.stdout.split(/\r?\n/)[0]?.trim() ?? "FFmpeg detected";
-    const encRes = await runProcess(binary, ["-hide_banner", "-encoders"]);
-    const availableEncoders: string[] = [];
+async function fileExistsOnDisk(filePath: string): Promise<boolean> {
+  try {
+    await nodeFs.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-    for (const enc of ["libx264", ...KNOWN_HW_ENCODERS]) {
+export async function detectFfmpegBinary(
+  customPath: string
+): Promise<string | null> {
+  const trimmed = customPath.trim();
+  if (trimmed.length > 0) {
+    const probe = await probeFfmpegVersion(trimmed);
+    return probe.ok ? trimmed : null;
+  }
+
+  for (const candidate of getCandidateFfmpegPaths()) {
+    if (candidate !== "ffmpeg" && !(await fileExistsOnDisk(candidate))) {
+      continue;
+    }
+    const probe = await probeFfmpegVersion(candidate);
+    if (probe.ok) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
+export async function testFfmpeg(
+  customPath: string,
+  vaapiDevice?: string
+): Promise<FfmpegTestResult> {
+  const trimmed = customPath.trim();
+  let detectedBinary: string | null = null;
+  let version: string | undefined;
+  let lastError: string | undefined;
+
+  if (trimmed.length > 0) {
+    const probe = await probeFfmpegVersion(trimmed);
+    if (probe.ok) {
+      detectedBinary = trimmed;
+      version = probe.version;
+    } else {
+      lastError = probe.error;
+    }
+  } else {
+    for (const candidate of getCandidateFfmpegPaths()) {
+      if (candidate !== "ffmpeg" && !(await fileExistsOnDisk(candidate))) {
+        continue;
+      }
+      const probe = await probeFfmpegVersion(candidate);
+      if (probe.ok) {
+        detectedBinary = candidate;
+        version = probe.version;
+        break;
+      }
+      lastError = probe.error;
+    }
+  }
+
+  if (!detectedBinary) {
+    const detail = lastError ? ` (${lastError})` : "";
+    return {
+      ok: false,
+      availableEncoders: [],
+      error: `FFmpeg not found${detail}. Install FFmpeg or set a custom path in settings.`,
+    };
+  }
+
+  const availableEncoders: string[] = [];
+  try {
+    const encRes = await runProcess(detectedBinary, [
+      "-hide_banner",
+      "-encoders",
+    ]);
+    for (const enc of DETECTABLE_ENCODERS) {
       if (encRes.stdout.includes(enc)) {
         availableEncoders.push(enc);
       }
     }
-
-    return {
-      ok: true,
-      version: firstLine,
-      availableEncoders,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      availableEncoders: [],
-      error: `FFmpeg not found (${message}). Install FFmpeg or set a custom path in settings.`,
-    };
+  } catch {
+    // Encoder listing is optional; version check already succeeded
   }
+
+  let vaapiStatus: string | undefined;
+  if (availableEncoders.includes("h264_vaapi")) {
+    const device = await resolveVaapiDevice(vaapiDevice);
+    vaapiStatus = device
+      ? `VAAPI: ${device}`
+      : "VAAPI: no render device found";
+  }
+
+  return {
+    ok: true,
+    detectedPath: detectedBinary,
+    version: version ?? "FFmpeg detected",
+    availableEncoders,
+    vaapiStatus,
+  };
+}
+
+export function getVideoEncodersToTry(
+  videoEncoder: VideoEncoder
+): Exclude<VideoEncoder, "auto">[] {
+  if (videoEncoder === "auto") {
+    return ["h264_nvenc", "h264_videotoolbox", "h264_vaapi", "libx264"];
+  }
+  return [videoEncoder];
+}
+
+export async function resolveVaapiDevice(
+  customDevice?: string
+): Promise<string | null> {
+  const trimmed = customDevice?.trim() ?? "";
+  if (trimmed.length > 0) {
+    return trimmed;
+  }
+
+  try {
+    const entries = await nodeFs.readdir("/dev/dri");
+    const renderNodes = entries
+      .filter((name) => name.startsWith("renderD"))
+      .sort();
+
+    for (const node of renderNodes) {
+      const candidate = `/dev/dri/${node}`;
+      if (await fileExistsOnDisk(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // /dev/dri not available on this platform or permission denied
+  }
+
+  return null;
+}
+
+export function mapWebmVp9Crf(videoQuality: number): number {
+  const q = Math.min(40, Math.max(18, Math.round(videoQuality)));
+  return Math.min(45, Math.max(20, Math.round(q + 4)));
+}
+
+export function buildWebmVideoArgs(
+  inputDiskPath: string,
+  outputPath: string,
+  codec: "libvpx-vp9" | "libvpx",
+  settings: StonePressSettings
+): string[] {
+  const vp9Crf = mapWebmVp9Crf(settings.videoQuality);
+  const videoArgs =
+    codec === "libvpx-vp9"
+      ? [
+          "-c:v",
+          "libvpx-vp9",
+          "-b:v",
+          "0",
+          "-crf",
+          String(vp9Crf),
+          "-deadline",
+          "good",
+          "-cpu-used",
+          "2",
+          "-row-mt",
+          "1",
+        ]
+      : ["-c:v", "libvpx", "-b:v", "0", "-crf", String(vp9Crf)];
+
+  return [
+    "-y",
+    "-loglevel",
+    "error",
+    "-i",
+    inputDiskPath,
+    ...videoArgs,
+    "-c:a",
+    "libopus",
+    "-b:a",
+    `${settings.videoAudioBitrate}k`,
+    outputPath,
+  ];
 }
 
 function buildVideoEncoderArgs(
@@ -158,11 +390,50 @@ function buildVideoEncoderArgs(
     case "h264_videotoolbox":
       return ["-c:v", "h264_videotoolbox", "-q:v", String(Math.max(1, 100 - q * 2)), "-pix_fmt", "yuv420p"];
     case "h264_vaapi":
-      return ["-c:v", "h264_vaapi", "-qp", String(q)];
+      return ["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-rc_mode", "CQP", "-qp", String(q)];
     case "libx264":
     default:
       return ["-c:v", "libx264", "-crf", String(q), "-preset", "medium", "-pix_fmt", "yuv420p"];
   }
+}
+
+export function buildVideoFfmpegArgs(
+  inputDiskPath: string,
+  outputPath: string,
+  targetExtension: string,
+  encoder: Exclude<VideoEncoder, "auto">,
+  settings: StonePressSettings,
+  vaapiDevice?: string | null
+): string[] {
+  const preInputArgs: string[] = [];
+  if (encoder === "h264_vaapi") {
+    if (!vaapiDevice) {
+      throw new Error(
+        "No readable VAAPI render device found under /dev/dri/renderD*. Set a custom VAAPI device in settings or switch Video encoder to Auto or CPU (libx264)."
+      );
+    }
+    preInputArgs.push("-vaapi_device", vaapiDevice);
+  }
+
+  const ext = targetExtension.toLowerCase();
+  const faststartArgs =
+    ext === "mp4" || ext === "mov" ? ["-movflags", "+faststart"] : [];
+
+  return [
+    "-y",
+    "-loglevel",
+    "error",
+    ...preInputArgs,
+    "-i",
+    inputDiskPath,
+    ...buildVideoEncoderArgs(encoder, settings.videoQuality),
+    ...faststartArgs,
+    "-c:a",
+    "aac",
+    "-b:a",
+    `${settings.videoAudioBitrate}k`,
+    outputPath,
+  ];
 }
 
 function buildImageArgs(
@@ -222,7 +493,9 @@ export async function compressWithFfmpeg(
   settings: StonePressSettings,
   signal?: AbortSignal
 ): Promise<FfmpegDiskOutput> {
-  const binary = resolveFfmpegBinary(settings.ffmpegPath);
+  const binary =
+    (await detectFfmpegBinary(settings.ffmpegPath)) ??
+    resolveFfmpegBinary(settings.ffmpegPath);
   const srcExt = sourceExtension.toLowerCase();
 
   let targetExtension = srcExt;
@@ -243,30 +516,64 @@ export async function compressWithFfmpeg(
 
   try {
     if (mediaType === "video") {
-      const encodersToTry: Exclude<VideoEncoder, "auto">[] =
-        settings.videoEncoder === "auto"
-          ? ["h264_nvenc", "h264_videotoolbox", "h264_vaapi", "libx264"]
-          : settings.videoEncoder === "libx264"
-            ? ["libx264"]
-            : [settings.videoEncoder, "libx264"];
-
-      let lastError = "Video compression failed.";
-      for (const encoder of encodersToTry) {
-        const args = [
-          "-y",
-          "-loglevel",
-          "error",
-          "-i",
-          inputDiskPath,
-          ...buildVideoEncoderArgs(encoder, settings.videoQuality),
-          "-movflags",
-          "+faststart",
-          "-c:a",
-          "aac",
-          "-b:a",
-          `${settings.videoAudioBitrate}k`,
-          outputPath,
+      if (targetExtension === "webm") {
+        const webmCodecs: Array<"libvpx-vp9" | "libvpx"> = [
+          "libvpx-vp9",
+          "libvpx",
         ];
+        let lastError = "WebM video compression failed.";
+
+        for (const codec of webmCodecs) {
+          const args = buildWebmVideoArgs(
+            inputDiskPath,
+            outputPath,
+            codec,
+            settings
+          );
+          const res = await runProcess(binary, args, signal);
+          if (res.code === 0) {
+            const fileStat = await nodeFs.stat(outputPath);
+            return {
+              outputPath,
+              targetExtension,
+              sizeBytes: fileStat.size,
+              cleanup,
+            };
+          }
+          lastError = res.stderr.trim() || `FFmpeg exited with code ${res.code}`;
+          if (signal?.aborted) {
+            throw new Error("Cancelled");
+          }
+        }
+        throw new Error(lastError);
+      }
+
+      const encodersToTry = getVideoEncodersToTry(settings.videoEncoder);
+      let lastError = "Video compression failed.";
+
+      for (const encoder of encodersToTry) {
+        let vaapiDevice: string | null = null;
+        if (encoder === "h264_vaapi") {
+          vaapiDevice = await resolveVaapiDevice(settings.vaapiDevice);
+          if (!vaapiDevice) {
+            const deviceErr =
+              "No readable VAAPI render device found under /dev/dri/renderD*. Set a custom VAAPI device in settings or switch Video encoder to Auto or CPU (libx264).";
+            if (settings.videoEncoder === "h264_vaapi") {
+              throw new Error(deviceErr);
+            }
+            lastError = deviceErr;
+            continue;
+          }
+        }
+
+        const args = buildVideoFfmpegArgs(
+          inputDiskPath,
+          outputPath,
+          targetExtension,
+          encoder,
+          settings,
+          vaapiDevice
+        );
 
         const res = await runProcess(binary, args, signal);
         if (res.code === 0) {
@@ -282,6 +589,12 @@ export async function compressWithFfmpeg(
         if (signal?.aborted) {
           throw new Error("Cancelled");
         }
+      }
+
+      if (settings.videoEncoder !== "auto") {
+        throw new Error(
+          `Video encoder "${settings.videoEncoder}" failed: ${lastError}. Switch Video encoder to Auto or CPU (libx264) in settings.`
+        );
       }
       throw new Error(lastError);
     }

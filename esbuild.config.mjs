@@ -13,8 +13,7 @@ const prod = process.argv[2] === "production";
 const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf-8"));
 const manifestId = manifest.id;
 
-const defaultTestingVault = "/home/xsip/Obzidian/Testing";
-const targetVault = process.env.OBSIDIAN_VAULT_PATH || defaultTestingVault;
+const targetVault = (process.env.OBSIDIAN_VAULT_PATH || "").trim();
 
 const context = await esbuild.context({
   banner: {
@@ -53,7 +52,7 @@ const context = await esbuild.context({
       name: "copy-on-build",
       setup(build) {
         build.onEnd((result) => {
-          if (result.errors.length === 0 && fs.existsSync(targetVault)) {
+          if (result.errors.length === 0 && targetVault && fs.existsSync(targetVault)) {
             const pluginDir = path.join(
               targetVault,
               ".obsidian",

@@ -125,7 +125,6 @@ export class SelectionModal extends Modal {
       btn.addEventListener("click", () => {
         this.activeFilter = f.key;
         this.updateFilterButtons();
-        this.selectNewByFilter(f.key);
         this.renderList();
       });
       this.filterButtons.set(f.key, btn);
@@ -280,16 +279,6 @@ export class SelectionModal extends Modal {
     return this.getItemsInActiveTypeFilter().filter(
       (i) => !this.hideCompressed || !i.alreadyCompressed
     );
-  }
-
-  private selectNewByFilter(filter: MediaType | "all"): void {
-    this.selectedPaths.clear();
-    for (const item of this.items) {
-      if (item.alreadyCompressed) continue;
-      if (filter === "all" || item.type === filter) {
-        this.selectedPaths.add(item.file.path);
-      }
-    }
   }
 
   private updateFilterButtons(): void {

@@ -5,6 +5,120 @@ export interface EngineOutput {
   targetExtension: string;
 }
 
+function toUint8Array(input: ArrayBuffer | Uint8Array): Uint8Array {
+  return input instanceof Uint8Array ? input : new Uint8Array(input);
+}
+
+function readFourCC(bytes: Uint8Array, offset: number): string {
+  return String.fromCharCode(
+    bytes[offset] ?? 0,
+    bytes[offset + 1] ?? 0,
+    bytes[offset + 2] ?? 0,
+    bytes[offset + 3] ?? 0
+  );
+}
+
+function readUint32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) |
+      ((bytes[offset + 1] ?? 0) << 8) |
+      ((bytes[offset + 2] ?? 0) << 16) |
+      ((bytes[offset + 3] ?? 0) << 24)) >>>
+    0
+  );
+}
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    (((bytes[offset] ?? 0) << 24) |
+      ((bytes[offset + 1] ?? 0) << 16) |
+      ((bytes[offset + 2] ?? 0) << 8) |
+      (bytes[offset + 3] ?? 0)) >>>
+    0
+  );
+}
+
+/**
+ * Detects animated WebP via RIFF/WEBP VP8X animation flag (bit 0x02) or ANIM chunk.
+ */
+export function isAnimatedWebp(input: ArrayBuffer | Uint8Array): boolean {
+  const bytes = toUint8Array(input);
+  if (bytes.byteLength < 16) return false;
+  if (readFourCC(bytes, 0) !== "RIFF" || readFourCC(bytes, 8) !== "WEBP") {
+    return false;
+  }
+
+  let offset = 12;
+  while (offset + 8 <= bytes.byteLength) {
+    const chunkType = readFourCC(bytes, offset);
+    const chunkSize = readUint32LE(bytes, offset + 4);
+    const payloadStart = offset + 8;
+
+    if (chunkType === "ANIM") {
+      return true;
+    }
+
+    if (chunkType === "VP8X" && chunkSize >= 10 && payloadStart < bytes.byteLength) {
+      const flags = bytes[payloadStart] ?? 0;
+      if ((flags & 0x02) !== 0) {
+        return true;
+      }
+    }
+
+    const paddedSize = chunkSize + (chunkSize & 1);
+    const nextOffset = payloadStart + paddedSize;
+    if (nextOffset <= offset) {
+      break;
+    }
+    offset = nextOffset;
+  }
+
+  return false;
+}
+
+/**
+ * Detects APNG via PNG signature and presence of an `acTL` chunk before `IDAT`.
+ */
+export function isApng(input: ArrayBuffer | Uint8Array): boolean {
+  const bytes = toUint8Array(input);
+  if (bytes.byteLength < 20) return false;
+
+  // Standard 8-byte PNG signature: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a
+  ) {
+    return false;
+  }
+
+  let offset = 8;
+  while (offset + 8 <= bytes.byteLength) {
+    const length = readUint32BE(bytes, offset);
+    const chunkType = readFourCC(bytes, offset + 4);
+
+    if (chunkType === "acTL") {
+      return true;
+    }
+    if (chunkType === "IDAT" || chunkType === "IEND") {
+      return false;
+    }
+
+    const nextOffset = offset + 12 + length;
+    if (nextOffset <= offset) {
+      break;
+    }
+    offset = nextOffset;
+  }
+
+  return false;
+}
+
 function getMimeType(ext: string): string {
   switch (ext.toLowerCase()) {
     case "jpg":

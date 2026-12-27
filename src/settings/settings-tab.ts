@@ -4,6 +4,7 @@ import { testFfmpeg } from "../engines/ffmpeg-engine";
 import StonePressPlugin from "../main";
 import { BackupManager } from "../managers/backup-manager";
 import { ImageEngine, VideoEncoder } from "../types";
+import { FfmpegSetupModal } from "../ui/modals/ffmpeg-setup-modal";
 
 class ClearHistoryModal extends Modal {
   constructor(
@@ -169,7 +170,10 @@ export class StonePressSettingTab extends PluginSettingTab {
         btn.setButtonText("Test FFmpeg").onClick(async () => {
           btn.setDisabled(true);
           btn.setButtonText("Testing...");
-          const res = await testFfmpeg(this.plugin.settings.ffmpegPath);
+          const res = await testFfmpeg(
+            this.plugin.settings.ffmpegPath,
+            this.plugin.settings.vaapiDevice
+          );
           btn.setDisabled(false);
           btn.setButtonText("Test FFmpeg");
 
@@ -178,9 +182,19 @@ export class StonePressSettingTab extends PluginSettingTab {
               res.availableEncoders.length > 0
                 ? res.availableEncoders.join(", ")
                 : "none detected";
-            new Notice(`${res.version}\nEncoders: ${encText}`, 7000);
+            const pathLine = res.detectedPath
+              ? `\nPath: ${res.detectedPath}`
+              : "";
+            const vaapiLine = res.vaapiStatus ? `\n${res.vaapiStatus}` : "";
+            new Notice(
+              `${res.version}${pathLine}\nEncoders: ${encText}${vaapiLine}`,
+              7000
+            );
           } else {
-            new Notice(res.error ?? "FFmpeg check failed.", 7000);
+            new FfmpegSetupModal(
+              this.app,
+              () => this.plugin.settings.ffmpegPath
+            ).open();
           }
         })
       );
@@ -198,6 +212,21 @@ export class StonePressSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.videoEncoder)
           .onChange(async (value) => {
             this.plugin.settings.videoEncoder = value as VideoEncoder;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("VAAPI render device")
+      .setDesc(
+        "Optional Linux DRI render node (such as /dev/dri/renderD128). Leave blank to auto-detect."
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder("/dev/dri/renderD128")
+          .setValue(this.plugin.settings.vaapiDevice)
+          .onChange(async (value) => {
+            this.plugin.settings.vaapiDevice = value.trim();
             await this.plugin.saveSettings();
           })
       );
@@ -272,7 +301,9 @@ export class StonePressSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Downmix audio to mono")
-      .setDesc("Convert stereo audio recordings to single-channel mono to save space.")
+      .setDesc(
+        "Convert stereo audio to single-channel mono to save space. Ideal for voice notes and recordings; turn off for stereo music."
+      )
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.audioMono)

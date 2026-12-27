@@ -141,6 +141,16 @@ export class HistoryManager {
     return this.index.entries[normalizePath(filePath)];
   }
 
+  remove(filePath: string): boolean {
+    const normalized = normalizePath(filePath);
+    if (normalized in this.index.entries) {
+      delete this.index.entries[normalized];
+      this.dirty = true;
+      return true;
+    }
+    return false;
+  }
+
   async computeFileHash(filePath: string): Promise<string> {
     const normalized = normalizePath(filePath);
     const adapter = this.app.vault.adapter;
@@ -212,7 +222,6 @@ export class HistoryManager {
             if (hash === existing.hash) {
               existing.mtime = currentMtime;
               this.dirty = true;
-              await this.save();
               return {
                 alreadyCompressed: true,
                 source: "history",
@@ -252,7 +261,6 @@ export class HistoryManager {
             }
             this.index.entries[normalizedPath] = updatedEntry;
             this.dirty = true;
-            await this.save();
 
             return {
               alreadyCompressed: true,
@@ -299,14 +307,15 @@ export class HistoryManager {
         ? this.index.entries[prevNormalized]
         : undefined);
 
-    if (prevNormalized !== finalPath && this.index.entries[prevNormalized]) {
-      delete this.index.entries[prevNormalized];
-    }
-
+    // Compute disk stat and hash BEFORE mutating entries so a failure preserves old entry
     const diskStat = await this.app.vault.adapter.stat(finalPath);
     const size = diskStat?.size ?? file.stat.size;
     const mtime = diskStat?.mtime ?? file.stat.mtime;
     const hash = await this.computeFileHash(finalPath);
+
+    if (prevNormalized !== finalPath && this.index.entries[prevNormalized]) {
+      delete this.index.entries[prevNormalized];
+    }
 
     const entry: CompressionHistoryEntry = {
       hash,
@@ -381,21 +390,9 @@ export class HistoryManager {
         continue;
       }
 
-      const label = backupManager.getBackupFolderLabel(file);
-      const candidates: string[] = [
-        normalizePath(`${root}/${label}/${file.name}`),
-      ];
-
-      const ext = file.extension.toLowerCase();
-      if (ext === "mp3") {
-        candidates.push(normalizePath(`${root}/${label}/${file.basename}.wav`));
-      } else if (ext === "webp") {
-        candidates.push(
-          normalizePath(`${root}/${label}/${file.basename}.png`),
-          normalizePath(`${root}/${label}/${file.basename}.jpg`),
-          normalizePath(`${root}/${label}/${file.basename}.jpeg`)
-        );
-      }
+      const candidates = backupManager
+        .getBackupCandidatePaths(file)
+        .map((c) => c.backupPath);
 
       const matchedBackupPath = candidates.find((c) => backupFileSet.has(c));
       if (!matchedBackupPath) {

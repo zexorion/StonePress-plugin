@@ -53,6 +53,12 @@ export function buildCompressionPreset(
     return parts.join(":");
   }
 
+  if (type === "video" && ext === "webm") {
+    const q = Math.min(40, Math.max(18, Math.round(settings.videoQuality)));
+    const vp9Crf = Math.min(45, Math.max(20, Math.round(q + 4)));
+    return `vid:webm:vp9:crf${vp9Crf}:opus${settings.videoAudioBitrate}k`;
+  }
+
   return `vid:crf${Math.round(settings.videoQuality)}:a${settings.videoAudioBitrate}k`;
 }
 
@@ -65,6 +71,7 @@ export const DEFAULT_SETTINGS: StonePressSettings = {
 
   ffmpegPath: "",
   videoEncoder: "auto",
+  vaapiDevice: "",
   videoQuality: 28,
   videoAudioBitrate: 128,
 
