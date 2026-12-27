@@ -39,6 +39,7 @@ export interface StonePressSettings {
   autoCompressVideos: boolean;
   autoCompressAudio: boolean;
   autoCompressDelayMs: number;
+  autoCompressShowNotice: boolean;
 
   // Backup & Safety
   enableBackup: boolean;

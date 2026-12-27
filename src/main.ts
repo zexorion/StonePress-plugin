@@ -844,6 +844,11 @@ export default class StonePressPlugin extends Plugin {
             7000
           );
         }
+      } else if (
+        this.settings.autoCompressShowNotice &&
+        summary.compressed > 0
+      ) {
+        this.showSummaryNotice(summary);
       }
     }
   }

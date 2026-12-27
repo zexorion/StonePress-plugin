@@ -86,6 +86,7 @@ export const DEFAULT_SETTINGS: StonePressSettings = {
   autoCompressVideos: false,
   autoCompressAudio: false,
   autoCompressDelayMs: 1000,
+  autoCompressShowNotice: true,
 
   enableBackup: true,
   backupFolder: ".trash",

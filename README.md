@@ -46,7 +46,7 @@ StonePress is an all-in-one local media compressor for Obsidian — shrink **ima
 - Manage the index anytime in Settings with **Import from backups**, **Prune missing**, and **Clear history**.
 
 **Smooth, Unobtrusive Workflow**
-- **Auto-Compress on Paste/Drop (opt-in)** — optionally compress newly pasted or dropped images, videos, or audio silently in the background after a configurable settle delay, with progress shown only in the status bar so writing is never interrupted.
+- **Auto-Compress on Paste/Drop (opt-in)** — optionally compress newly pasted or dropped images, videos, or audio in the background after a configurable settle delay, with status bar progress and an optional completion notification so writing is never interrupted.
 - **Single Sequential Background Queue** — minimize the progress window to Obsidian's bottom-right Status Bar, click the Status Bar to re-open live progress anytime, and queue additional files mid-run without spawning parallel FFmpeg jobs.
 - **Comfortable Selection UI** — spacious file list with media-type filters that preserve cross-type selections, `Hide already compressed` toggle, `Enter` key confirmation, and automatic link updates across your vault via Obsidian's File Manager.
 - **Smart FFmpeg Setup** — auto-detects FFmpeg across common macOS, Windows, and Linux install paths, and displays an OS- and distro-specific install guide with one-click Copy and **Re-check FFmpeg** if FFmpeg is missing.
@@ -61,7 +61,7 @@ StonePress is an all-in-one local media compressor for Obsidian — shrink **ima
 - **Images** — choose Canvas API or FFmpeg, set quality and max width/height, or enable JPG/PNG → WebP conversion.
 - **Videos** — configure FFmpeg path (with **Test FFmpeg**), encoder (`Auto`, `libx264`, `h264_nvenc`, `h264_vaapi`, `h264_videotoolbox`), optional VAAPI render device, CRF/QP quality, and video audio bitrate.
 - **Audio** — set M4A, Opus, and MP3 bitrates, toggle mono downmix for voice notes, and toggle `.wav` → `.mp3` conversion.
-- **Automation** — opt in to **Auto-compress new media files**, choose per-type toggles (Images, Videos, Audio), and tune the **Settle delay (ms)**.
+- **Automation** — opt in to **Auto-compress new media files**, choose per-type toggles (Images, Videos, Audio), tune the **Settle delay (ms)**, and toggle **Show completion notification**.
 - **Backup and safety** — configure the backup folder, skip-if-larger, **Remember compressed files**, history maintenance tools (**Import from backups**, **Prune missing**, **Clear history**), and excluded folders.
 
 ## <img src="assets/bonefire.gif" width="40"> Commands & Hotkeys

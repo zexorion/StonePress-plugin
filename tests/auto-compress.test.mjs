@@ -159,14 +159,16 @@ describe("Auto-compress on paste/drop (v1.3.0)", () => {
       await new Promise((r) => setTimeout(r, 200));
 
       assert.deepStrictEqual(compressedPaths, ["Inbox/photo.jpg"], "Only images should auto-compress");
-      assert.strictEqual(statusBarWasVisibleDuringRun, true, "Status Bar must show live progress during silent auto-compress");
+      assert.strictEqual(statusBarWasVisibleDuringRun, true, "Status Bar must show live progress during auto-compress");
       assert(!openedModals.some((m) => m instanceof ProgressModal), "Auto-compress must NOT pop open ProgressModal");
-      assert(statusBar.hasClass("is-hidden"), "Status Bar must hide cleanly after silent job finishes");
+      assert(statusBar.hasClass("is-hidden"), "Status Bar must hide cleanly after auto-compress finishes");
       assert.strictEqual(
         obsidian.Notice.history.length,
-        0,
-        "Silent auto-compress success must NOT pop a summary Notice"
+        1,
+        "Auto-compress should show a completion Notice by default (autoCompressShowNotice: true)"
       );
+      assert(obsidian.Notice.history[0].includes("Compressed: 1 file(s)"));
+      assert(obsidian.Notice.history[0].includes("Saved:"));
     } finally {
       CompressionManager.prototype.compressItem = origCompress;
       obsidian.Modal._onOpenHook = null;
@@ -370,6 +372,20 @@ describe("Auto-compress on paste/drop (v1.3.0)", () => {
       await plugin.runCompressionBatch([{ file: bad, type: "image", size: bad.stat.size }], { silent: true });
       assert.strictEqual(obsidian.Notice.history.length, 1);
       assert(obsidian.Notice.history[0].includes("Failed: 1"));
+
+      // 3. With autoCompressShowNotice: false, normal success stays completely silent (0 Notices)
+      plugin.settings.autoCompressShowNotice = false;
+      CompressionManager.prototype.compressItem = async function (item) {
+        return { file: item.file, status: "compressed", originalBytes: 1000, newBytes: 400 };
+      };
+      obsidian.Notice.history.length = 0;
+      const quietOk = await createTempFile(app, tmpDir, "Inbox/quiet.jpg");
+      await plugin.runCompressionBatch([{ file: quietOk, type: "image", size: quietOk.stat.size }], { silent: true });
+      assert.strictEqual(
+        obsidian.Notice.history.length,
+        0,
+        "When autoCompressShowNotice is false, auto-compress success must remain silent"
+      );
     } finally {
       CompressionManager.prototype.compressItem = origCompress;
       plugin.onunload();

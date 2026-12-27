@@ -331,7 +331,7 @@ export class StonePressSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Auto-compress new media files")
       .setDesc(
-        "Automatically compress pasted, dropped, or newly added media files silently in the background (progress appears in the status bar only)."
+        "Automatically compress pasted, dropped, or newly added media files in the background (progress appears in the status bar)."
       )
       .addToggle((toggle) =>
         toggle
@@ -394,6 +394,20 @@ export class StonePressSettingTab extends PluginSettingTab {
           )
           .onChange(async (value) => {
             this.plugin.settings.autoCompressDelayMs = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Show completion notification")
+      .setDesc(
+        "Display a summary notification when auto-compression finishes. Errors and skipped-PNG tips are still shown when disabled."
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.autoCompressShowNotice)
+          .onChange(async (value) => {
+            this.plugin.settings.autoCompressShowNotice = value;
             await this.plugin.saveSettings();
           })
       );
