@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -12,11 +13,23 @@ const {
   obsidian,
   DEFAULT_SETTINGS,
   BackupManager,
+  CompressionManager,
   HistoryManager,
   RestoreConfirmModal,
   StonePressPlugin,
   buildBackupFolderLabel,
 } = bundle;
+
+function hasFfmpegAvailable() {
+  try {
+    execFileSync("ffmpeg", ["-version"], { stdio: "pipe" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const HAS_FFMPEG = hasFfmpegAvailable();
 
 const tmpDirs = [];
 
@@ -27,9 +40,15 @@ after(async () => {
 });
 
 describe("Collision-safe backups & one-click restore", () => {
-  test("buildBackupFolderLabel prevents nested folder collisions while preserving single-level labels", () => {
-    assert.strictEqual(buildBackupFolderLabel(""), "Root_Org");
-    assert.strictEqual(buildBackupFolderLabel("/"), "Root_Org");
+  test("buildBackupFolderLabel prevents nested & root/Root folder collisions while preserving single-level labels", () => {
+    assert.strictEqual(buildBackupFolderLabel(""), "__root_Org");
+    assert.strictEqual(buildBackupFolderLabel("/"), "__root_Org");
+    assert.strictEqual(buildBackupFolderLabel("Root"), "Root_Org");
+    assert.notStrictEqual(
+      buildBackupFolderLabel(""),
+      buildBackupFolderLabel("Root"),
+      "Root files ('') must not collide with a literal 'Root/' folder"
+    );
     assert.strictEqual(buildBackupFolderLabel("Projects"), "Projects_Org");
     assert.strictEqual(
       buildBackupFolderLabel("Archive/Projects"),
@@ -226,5 +245,169 @@ describe("Collision-safe backups & one-click restore", () => {
     } finally {
       obsidian.Modal._onOpenHook = null;
     }
+  });
+
+  test("root files ('') vs literal Root/ folder never collide, while legacy Root_Org still resolves for root files", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "stonepress-root-"));
+    tmpDirs.push(tmpDir);
+
+    await fsp.mkdir(path.join(tmpDir, "Root"), { recursive: true });
+    const rootBytes = Buffer.from("VAULT_ROOT_FILE_CONTENT_111111");
+    const rootFolderBytes = Buffer.from("LITERAL_ROOT_FOLDER_FILE_22222");
+    await fsp.writeFile(path.join(tmpDir, "cover.png"), rootBytes);
+    await fsp.writeFile(path.join(tmpDir, "Root/cover.png"), rootFolderBytes);
+
+    const app = obsidian.createMockApp(tmpDir);
+    app.vault._refreshFilesFromDisk();
+    const bm = new BackupManager(app, DEFAULT_SETTINGS);
+
+    const fRoot = app.vault.getAbstractFileByPath("cover.png");
+    const fFolder = app.vault.getAbstractFileByPath("Root/cover.png");
+
+    const l1 = await bm.backupOriginalFromDisk(fRoot, app.vault.adapter.getFullPath(fRoot.path));
+    const l2 = await bm.backupOriginalFromDisk(fFolder, app.vault.adapter.getFullPath(fFolder.path));
+    assert.strictEqual(l1, "__root_Org");
+    assert.strictEqual(l2, "Root_Org");
+    assert.deepStrictEqual(fs.readFileSync(path.join(tmpDir, ".trash/__root_Org/cover.png")), rootBytes);
+    assert.deepStrictEqual(fs.readFileSync(path.join(tmpDir, ".trash/Root_Org/cover.png")), rootFolderBytes);
+
+    // Legacy Root_Org fallback still works for a root file when no Root/<file> exists
+    await fsp.mkdir(path.join(tmpDir, ".trash/Root_Org"), { recursive: true });
+    await fsp.writeFile(path.join(tmpDir, "oldroot.m4a"), Buffer.from("SMALL"));
+    await fsp.writeFile(path.join(tmpDir, ".trash/Root_Org/oldroot.m4a"), Buffer.from("BIG_LEGACY_ROOT_BACKUP"));
+    app.vault._refreshFilesFromDisk();
+    const legacyRootFile = app.vault.getAbstractFileByPath("oldroot.m4a");
+    const legacyMatch = await bm.findBackupForFile(legacyRootFile);
+    assert(legacyMatch && legacyMatch.backupPath === ".trash/Root_Org/oldroot.m4a");
+  });
+
+  test("restoreOriginal -> lookup returns alreadyCompressed: false -> compressBatch re-compresses cleanly & hides restore menu when restored", { skip: !HAS_FFMPEG }, async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "stonepress-rst-recomp-"));
+    tmpDirs.push(tmpDir);
+
+    await fsp.mkdir(path.join(tmpDir, "Audio"), { recursive: true });
+    execFileSync(
+      "ffmpeg",
+      ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=3:amplitude=0.4", "-ac", "2", "-c:a", "aac", "-b:a", "256k", path.join(tmpDir, "Audio/note.m4a")],
+      { stdio: "pipe" }
+    );
+
+    const app = obsidian.createMockApp(tmpDir);
+    app.vault._refreshFilesFromDisk();
+    const bm = new BackupManager(app, DEFAULT_SETTINGS);
+    const history = new HistoryManager(app, DEFAULT_SETTINGS, "stonepress");
+    await history.load();
+    const cm = new CompressionManager(app, DEFAULT_SETTINGS, history);
+
+    const file = app.vault.getAbstractFileByPath("Audio/note.m4a");
+
+    // 1. Compress
+    const s1 = await cm.compressBatch([{ file, type: "audio", size: file.stat.size }]);
+    assert.strictEqual(s1.compressed, 1);
+    app.vault._syncFileStat(file);
+    assert.strictEqual(bm.canRestoreFromBackupSync(file), true, "Compressed file should show Restore menu");
+
+    // 2. Restore original
+    const rst = await bm.restoreOriginal(file, history);
+    assert.strictEqual(rst.restored, true);
+    app.vault._syncFileStat(file);
+    assert.strictEqual(bm.canRestoreFromBackupSync(file), false, "Already-restored file (same ext & size) must hide Restore menu");
+
+    // 3. Lookup must return alreadyCompressed: false (strict < size check)
+    const lookup = await history.lookup(file, bm);
+    assert.strictEqual(lookup.alreadyCompressed, false, "Restored file must NOT be treated as already compressed");
+
+    // 4. Re-compress without forceRecompress succeeds cleanly
+    const s2 = await cm.compressBatch([{ file, type: "audio", size: file.stat.size }]);
+    assert.strictEqual(s2.compressed, 1, "Restored file must compress cleanly without forceRecompress");
+  });
+
+  test("legacy backup migration: forceRecompress on Nested/Sub/pic.webp preserves legacy .trash/Sub_Org/pic.png", { skip: !HAS_FFMPEG }, async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "stonepress-legacy-mig-"));
+    tmpDirs.push(tmpDir);
+
+    await fsp.mkdir(path.join(tmpDir, "Nested/Sub"), { recursive: true });
+    await fsp.mkdir(path.join(tmpDir, ".trash/Sub_Org"), { recursive: true });
+
+    // Create real WebP + real PNG original in legacy backup location
+    const webpPath = path.join(tmpDir, "Nested/Sub/pic.webp");
+    const legacyPngPath = path.join(tmpDir, ".trash/Sub_Org/pic.png");
+    execFileSync(
+      "ffmpeg",
+      ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x480:duration=1", "-frames:v", "1", "-c:v", "libwebp", "-lossless", "1", webpPath],
+      { stdio: "pipe" }
+    );
+    const origPngBytes = Buffer.from("TRUE_ORIGINAL_PNG_BYTES_PRE_CONVERSION_9876543210");
+    await fsp.writeFile(legacyPngPath, origPngBytes);
+
+    const app = obsidian.createMockApp(tmpDir);
+    app.vault._refreshFilesFromDisk();
+    const settings = { ...DEFAULT_SETTINGS, imageEngine: "ffmpeg", imageQuality: 0.4 };
+    const bm = new BackupManager(app, settings);
+    const history = new HistoryManager(app, settings, "stonepress");
+    await history.load();
+    const cm = new CompressionManager(app, settings, history);
+
+    const webpFile = app.vault.getAbstractFileByPath("Nested/Sub/pic.webp");
+    const res = await cm.compressBatch([
+      { file: webpFile, type: "image", size: webpFile.stat.size, forceRecompress: true },
+    ]);
+    assert.strictEqual(res.compressed, 1);
+
+    // Must NOT have created .trash/Nested__Sub_Org/pic.webp!
+    assert.strictEqual(
+      fs.existsSync(path.join(tmpDir, ".trash/Nested__Sub_Org/pic.webp")),
+      false,
+      "forceRecompress must NOT write a new backup of already-compressed webp when legacy Sub_Org/pic.png exists"
+    );
+
+    // Restoring restores the true original PNG bytes and .png extension
+    const rst = await bm.restoreOriginal(webpFile, history);
+    assert.strictEqual(rst.restored, true);
+    assert.strictEqual(rst.restoredPath, "Nested/Sub/pic.png");
+    assert.strictEqual(rst.backupPath, ".trash/Sub_Org/pic.png");
+    assert.deepStrictEqual(fs.readFileSync(path.join(tmpDir, "Nested/Sub/pic.png")), origPngBytes);
+  });
+
+  test("restoreOriginal rolls back on renameFile failure and survives non-fatal history save error", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "stonepress-rst-rb-"));
+    tmpDirs.push(tmpDir);
+
+    await fsp.mkdir(path.join(tmpDir, "Pics"), { recursive: true });
+    await fsp.mkdir(path.join(tmpDir, ".trash/Pics_Org"), { recursive: true });
+    const webpBytes = Buffer.from("COMPRESSED_WEBP_BEFORE_RESTORE");
+    const pngBytes = Buffer.from("ORIGINAL_PNG_BACKUP_BYTES_1234567890");
+    await fsp.writeFile(path.join(tmpDir, "Pics/item.webp"), webpBytes);
+    await fsp.writeFile(path.join(tmpDir, ".trash/Pics_Org/item.png"), pngBytes);
+
+    const app = obsidian.createMockApp(tmpDir);
+    app.vault._refreshFilesFromDisk();
+    const bm = new BackupManager(app, DEFAULT_SETTINGS);
+    const history = new HistoryManager(app, DEFAULT_SETTINGS, "stonepress");
+    await history.load();
+    const file = app.vault.getAbstractFileByPath("Pics/item.webp");
+
+    // 1. Failing renameFile rolls back to pre-restore webp bytes
+    const origRename = app.fileManager.renameFile.bind(app.fileManager);
+    app.fileManager.renameFile = async () => {
+      throw new Error("Simulated restore rename failure");
+    };
+    await assert.rejects(() => bm.restoreOriginal(file, history), /Simulated restore rename failure/);
+    assert.deepStrictEqual(
+      fs.readFileSync(path.join(tmpDir, "Pics/item.webp")),
+      webpBytes,
+      "Pre-restore bytes must be rolled back when renameFile throws during restore"
+    );
+    app.fileManager.renameFile = origRename;
+
+    // 2. Non-fatal history.saveIfDirty error does not falsely fail restore
+    await history.record(file, pngBytes.length, "img:canvas:q0.75:webp");
+    history.saveIfDirty = async () => {
+      throw new Error("Simulated history write failure");
+    };
+    const okRes = await bm.restoreOriginal(file, history);
+    assert.strictEqual(okRes.restored, true);
+    assert.strictEqual(okRes.restoredPath, "Pics/item.png");
+    assert.deepStrictEqual(fs.readFileSync(path.join(tmpDir, "Pics/item.png")), pngBytes);
   });
 });

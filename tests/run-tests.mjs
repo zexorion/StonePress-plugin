@@ -32,6 +32,7 @@ export {
 export {
   BackupManager,
   atomicReplaceDiskFile,
+  atomicWriteBufferToDisk,
   buildBackupFolderLabel,
 } from "../src/managers/backup-manager";
 export { HistoryManager } from "../src/managers/history-manager";

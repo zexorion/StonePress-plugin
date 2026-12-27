@@ -1,19 +1,27 @@
 import * as crypto from "crypto";
 import * as fsSync from "fs";
 import * as fs from "fs/promises";
+import * as os from "os";
 import * as path from "path";
 import { App, FileSystemAdapter, TFile, normalizePath } from "obsidian";
 import { StonePressSettings } from "../types";
 import type { HistoryManager } from "./history-manager";
 
-interface NodeFsSyncExists {
+interface NodeFsSyncOps {
   existsSync(filePath: string): boolean;
+  statSync(filePath: string): { size: number };
 }
 
 interface NodeFsOps {
   copyFile(src: string, dest: string): Promise<void>;
+  writeFile(filePath: string, data: Uint8Array): Promise<void>;
   rename(oldPath: string, newPath: string): Promise<void>;
-  rm(targetPath: string, options: { force: boolean }): Promise<void>;
+  mkdtemp(prefix: string): Promise<string>;
+  rm(targetPath: string, options: { recursive?: boolean; force: boolean }): Promise<void>;
+}
+
+interface NodeOsOps {
+  tmpdir(): string;
 }
 
 interface NodePathOps {
@@ -31,12 +39,15 @@ interface NodeCrypto {
   createHash(algorithm: "sha256"): NodeHash;
 }
 
-const nodeFsSync = fsSync as unknown as NodeFsSyncExists;
+const nodeFsSync = fsSync as unknown as NodeFsSyncOps;
 const nodeFs = fs as unknown as NodeFsOps;
+const nodeOs = os as unknown as NodeOsOps;
 const nodePath = path as unknown as NodePathOps;
 const nodeCrypto = crypto as unknown as NodeCrypto;
 
 const MAX_PLAIN_LABEL_LENGTH = 100;
+const ROOT_BACKUP_LABEL = "__root_Org";
+const LEGACY_ROOT_BACKUP_LABEL = "Root_Org";
 
 export interface BackupCandidate {
   backupPath: string;
@@ -78,15 +89,33 @@ export async function atomicReplaceDiskFile(
   }
 }
 
+export async function atomicWriteBufferToDisk(
+  data: ArrayBuffer,
+  targetDiskPath: string
+): Promise<void> {
+  const dir = nodePath.dirname(targetDiskPath);
+  const base = nodePath.basename(targetDiskPath);
+  const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const siblingTmpPath = nodePath.join(dir, `.${base}.stonepress-tmp-${suffix}`);
+
+  try {
+    await nodeFs.writeFile(siblingTmpPath, new Uint8Array(data));
+    await nodeFs.rename(siblingTmpPath, targetDiskPath);
+  } catch (err) {
+    await nodeFs.rm(siblingTmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
 export function buildBackupFolderLabel(parentPath: string): string {
   const clean = normalizePath(parentPath);
   if (!clean || clean === "/") {
-    return "Root_Org";
+    return ROOT_BACKUP_LABEL;
   }
 
   const segments = clean.split("/").filter((s) => s.length > 0);
   if (segments.length === 0) {
-    return "Root_Org";
+    return ROOT_BACKUP_LABEL;
   }
 
   const joined = segments.join("__");
@@ -124,7 +153,7 @@ export class BackupManager {
   getLegacyBackupFolderLabel(file: TFile): string {
     const parentName = file.parent?.name;
     if (!parentName || parentName === "/" || parentName === "") {
-      return "Root_Org";
+      return LEGACY_ROOT_BACKUP_LABEL;
     }
     return `${parentName}_Org`;
   }
@@ -137,7 +166,8 @@ export class BackupManager {
 
   /**
    * Returns backup candidates in fixed priority order:
-   * 1. Collision-safe folder label before legacy `<Parent>_Org` label.
+   * 1. Collision-safe folder label (`__root_Org` for root, `<Parent>_Org` for top-level, `<A__B>_Org` for nested)
+   *    before legacy `<Parent>_Org` / `Root_Org` label.
    * 2. Exact filename first, then pre-conversion originals (`.wav` for `.mp3`; `.png` > `.jpg` > `.jpeg` for `.webp`).
    */
   getBackupCandidatePaths(file: TFile): BackupCandidate[] {
@@ -181,12 +211,60 @@ export class BackupManager {
     return candidates;
   }
 
+  /**
+   * Checks whether a legacy backup folder label (e.g. `Projects_Org` or `Root_Org`) is owned
+   * by a distinct top-level folder file in the vault (`Projects/a.png` or `Root/a.png`),
+   * so nested/root files never mistakenly claim another folder's primary backup.
+   */
+  private isLegacyCandidateOwnedByTopLevelFile(
+    file: TFile,
+    candidate: BackupCandidate
+  ): boolean {
+    if (!candidate.isLegacyLocation) {
+      return false;
+    }
+
+    const ownerFolder = candidate.folderLabel.endsWith("_Org")
+      ? candidate.folderLabel.slice(0, -4)
+      : candidate.folderLabel;
+    if (!ownerFolder) {
+      return false;
+    }
+
+    const filePath = normalizePath(file.path);
+    const possibleOwnerPaths = [
+      normalizePath(`${ownerFolder}/${candidate.backupName}`),
+      normalizePath(`${ownerFolder}/${file.name}`),
+    ];
+
+    return possibleOwnerPaths.some(
+      (ownerPath) =>
+        ownerPath !== filePath &&
+        this.app.vault.getAbstractFileByPath(ownerPath) !== null
+    );
+  }
+
+  findBackupPathInSet(file: TFile, backupFileSet: Set<string>): string | null {
+    for (const candidate of this.getBackupCandidatePaths(file)) {
+      if (this.isLegacyCandidateOwnedByTopLevelFile(file, candidate)) {
+        continue;
+      }
+      if (backupFileSet.has(candidate.backupPath)) {
+        return candidate.backupPath;
+      }
+    }
+    return null;
+  }
+
   hasBackupSync(file: TFile): boolean {
     const adapter = this.app.vault.adapter;
     if (!(adapter instanceof FileSystemAdapter)) {
       return false;
     }
     for (const candidate of this.getBackupCandidatePaths(file)) {
+      if (this.isLegacyCandidateOwnedByTopLevelFile(file, candidate)) {
+        continue;
+      }
       const diskPath = adapter.getFullPath(candidate.backupPath);
       if (nodeFsSync.existsSync(diskPath)) {
         return true;
@@ -195,9 +273,56 @@ export class BackupManager {
     return false;
   }
 
+  /**
+   * Returns true only if a backup exists AND differs from the current file
+   * (either different extension or different byte size — hides Restore when already restored).
+   */
+  canRestoreFromBackupSync(file: TFile): boolean {
+    const adapter = this.app.vault.adapter;
+    if (!(adapter instanceof FileSystemAdapter)) {
+      return false;
+    }
+
+    let currentSize = file.stat.size;
+    try {
+      const currentDiskPath = adapter.getFullPath(file.path);
+      if (nodeFsSync.existsSync(currentDiskPath)) {
+        currentSize = nodeFsSync.statSync(currentDiskPath).size;
+      }
+    } catch {
+      // Fall back to cached file.stat.size
+    }
+
+    for (const candidate of this.getBackupCandidatePaths(file)) {
+      if (this.isLegacyCandidateOwnedByTopLevelFile(file, candidate)) {
+        continue;
+      }
+      const diskPath = adapter.getFullPath(candidate.backupPath);
+      if (!nodeFsSync.existsSync(diskPath)) {
+        continue;
+      }
+      try {
+        const backupSize = nodeFsSync.statSync(diskPath).size;
+        const sameExt =
+          candidate.backupExtension.toLowerCase() ===
+          file.extension.toLowerCase();
+        if (sameExt && currentSize === backupSize) {
+          return false;
+        }
+        return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  }
+
   async findBackupForFile(file: TFile): Promise<BackupMatch | null> {
     const adapter = this.app.vault.adapter;
     for (const candidate of this.getBackupCandidatePaths(file)) {
+      if (this.isLegacyCandidateOwnedByTopLevelFile(file, candidate)) {
+        continue;
+      }
       if (!(await adapter.exists(candidate.backupPath))) {
         continue;
       }
@@ -221,7 +346,9 @@ export class BackupManager {
     const match = await this.findBackupForFile(file);
     if (!match) return false;
 
-    return file.stat.size <= match.backupSize;
+    const freshStat = await this.app.vault.adapter.stat(file.path);
+    const currentSize = freshStat?.size ?? file.stat.size;
+    return currentSize < match.backupSize;
   }
 
   async backupOriginal(
@@ -232,16 +359,18 @@ export class BackupManager {
       return undefined;
     }
 
+    // Preserve any existing backup (primary or legacy, including pre-conversion extensions)
+    const existing = await this.findBackupForFile(file);
+    if (existing) {
+      return existing.folderLabel;
+    }
+
     const root = this.getBackupRoot();
     const label = this.getBackupFolderLabel(file);
     const dirPath = normalizePath(`${root}/${label}`);
     const backupPath = normalizePath(`${dirPath}/${file.name}`);
 
     const adapter = this.app.vault.adapter;
-    if (await adapter.exists(backupPath)) {
-      return label;
-    }
-
     if (!(await adapter.exists(root))) {
       await adapter.mkdir(root);
     }
@@ -266,14 +395,16 @@ export class BackupManager {
       throw new Error("Local filesystem access is required for disk backup.");
     }
 
+    // Preserve any existing backup (primary or legacy, including pre-conversion extensions)
+    const existing = await this.findBackupForFile(file);
+    if (existing) {
+      return existing.folderLabel;
+    }
+
     const root = this.getBackupRoot();
     const label = this.getBackupFolderLabel(file);
     const dirPath = normalizePath(`${root}/${label}`);
     const backupPath = normalizePath(`${dirPath}/${file.name}`);
-
-    if (await adapter.exists(backupPath)) {
-      return label;
-    }
 
     if (!(await adapter.exists(root))) {
       await adapter.mkdir(root);
@@ -322,41 +453,93 @@ export class BackupManager {
 
     const previousPath = normalizePath(file.path);
     const adapter = this.app.vault.adapter;
-    onInternalPathWrite?.(previousPath);
+    const needsRename =
+      match.backupExtension.toLowerCase() !== file.extension.toLowerCase();
 
-    if (adapter instanceof FileSystemAdapter) {
-      const targetDiskPath = adapter.getFullPath(previousPath);
-      const backupDiskPath = adapter.getFullPath(match.backupPath);
-      await atomicReplaceDiskFile(backupDiskPath, targetDiskPath);
-    } else {
-      const data = await adapter.readBinary(match.backupPath);
-      await this.app.vault.modifyBinary(file, data);
+    let rollbackTmpDir: string | null = null;
+    let rollbackDiskPath: string | null = null;
+    let rollbackBuffer: ArrayBuffer | null = null;
+
+    try {
+      // Save pre-restore snapshot when an extension rename will follow, for safe rollback
+      if (needsRename) {
+        if (adapter instanceof FileSystemAdapter) {
+          rollbackTmpDir = await nodeFs.mkdtemp(
+            nodePath.join(nodeOs.tmpdir(), "stonepress-restore-")
+          );
+          rollbackDiskPath = nodePath.join(rollbackTmpDir, "pre-restore");
+          await nodeFs.copyFile(
+            adapter.getFullPath(previousPath),
+            rollbackDiskPath
+          );
+        } else {
+          rollbackBuffer = await this.app.vault.readBinary(file);
+        }
+      }
+
+      onInternalPathWrite?.(previousPath);
+
+      if (adapter instanceof FileSystemAdapter) {
+        const targetDiskPath = adapter.getFullPath(previousPath);
+        const backupDiskPath = adapter.getFullPath(match.backupPath);
+        await atomicReplaceDiskFile(backupDiskPath, targetDiskPath);
+      } else {
+        const data = await adapter.readBinary(match.backupPath);
+        await this.app.vault.modifyBinary(file, data);
+      }
+
+      let renamedFrom: string | undefined;
+      if (needsRename) {
+        const restoredPath = this.buildUniqueRestoredPath(
+          file,
+          match.backupExtension
+        );
+        onInternalPathWrite?.(restoredPath);
+        try {
+          await this.app.fileManager.renameFile(file, restoredPath);
+          renamedFrom = previousPath;
+        } catch (renameErr) {
+          if (adapter instanceof FileSystemAdapter && rollbackDiskPath) {
+            await atomicReplaceDiskFile(
+              rollbackDiskPath,
+              adapter.getFullPath(previousPath)
+            ).catch(() => undefined);
+          } else if (rollbackBuffer) {
+            await this.app.vault
+              .modifyBinary(file, rollbackBuffer)
+              .catch(() => undefined);
+          }
+          throw renameErr;
+        }
+      }
+
+      if (historyManager) {
+        historyManager.remove(previousPath);
+        historyManager.remove(file.path);
+        try {
+          await historyManager.saveIfDirty();
+        } catch (histErr) {
+          console.warn(
+            "StonePress: failed to update compression history after restore",
+            histErr
+          );
+        }
+      }
+
+      return {
+        restored: true,
+        restoredPath: normalizePath(file.path),
+        backupPath: match.backupPath,
+        backupName: match.backupName,
+        restoredBytes: match.backupSize,
+        renamedFrom,
+      };
+    } finally {
+      if (rollbackTmpDir) {
+        await nodeFs
+          .rm(rollbackTmpDir, { recursive: true, force: true })
+          .catch(() => undefined);
+      }
     }
-
-    let renamedFrom: string | undefined;
-    if (match.backupExtension.toLowerCase() !== file.extension.toLowerCase()) {
-      const restoredPath = this.buildUniqueRestoredPath(
-        file,
-        match.backupExtension
-      );
-      onInternalPathWrite?.(restoredPath);
-      await this.app.fileManager.renameFile(file, restoredPath);
-      renamedFrom = previousPath;
-    }
-
-    if (historyManager) {
-      historyManager.remove(previousPath);
-      historyManager.remove(file.path);
-      await historyManager.saveIfDirty();
-    }
-
-    return {
-      restored: true,
-      restoredPath: normalizePath(file.path),
-      backupPath: match.backupPath,
-      backupName: match.backupName,
-      restoredBytes: match.backupSize,
-      renamedFrom,
-    };
   }
 }

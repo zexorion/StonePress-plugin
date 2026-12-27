@@ -390,11 +390,10 @@ export class HistoryManager {
         continue;
       }
 
-      const candidates = backupManager
-        .getBackupCandidatePaths(file)
-        .map((c) => c.backupPath);
-
-      const matchedBackupPath = candidates.find((c) => backupFileSet.has(c));
+      const matchedBackupPath = backupManager.findBackupPathInSet(
+        file,
+        backupFileSet
+      );
       if (!matchedBackupPath) {
         continue;
       }
@@ -405,7 +404,7 @@ export class HistoryManager {
         continue;
       }
 
-      if (currentStat.size > backupStat.size) {
+      if (currentStat.size >= backupStat.size) {
         continue;
       }
 

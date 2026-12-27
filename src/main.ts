@@ -155,7 +155,7 @@ export default class StonePressPlugin extends Plugin {
                 });
             });
             const backupManager = new BackupManager(this.app, this.settings);
-            if (backupManager.hasBackupSync(file)) {
+            if (backupManager.canRestoreFromBackupSync(file)) {
               menu.addItem((item) => {
                 item
                   .setTitle("Restore original from backup")
@@ -541,7 +541,7 @@ export default class StonePressPlugin extends Plugin {
         res.restoredBytes !== undefined
           ? ` (${formatBytes(res.restoredBytes)})`
           : "";
-      const fromText = res.backupName ? ` from backup ${res.backupName}` : "";
+      const fromText = res.backupPath ? ` from ${res.backupPath}` : "";
       new Notice(
         `Restored original: ${res.restoredPath ?? file.path}${fromText}${sizeText}`
       );

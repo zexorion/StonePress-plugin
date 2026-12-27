@@ -16,6 +16,7 @@ const {
   isAnimatedWebp,
   isApng,
   atomicReplaceDiskFile,
+  atomicWriteBufferToDisk,
   BackupManager,
   HistoryManager,
   CompressionManager,
@@ -108,7 +109,7 @@ describe("Animated image guard (WebP & APNG)", () => {
     assert.strictEqual(isApng(Buffer.from("NOT_A_PNG_FILE")), false);
   });
 
-  test("Canvas compression skips animated WebP & APNG without recording history", async () => {
+  test("both Canvas and FFmpeg image engines skip animated WebP & APNG without recording history", async () => {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "stonepress-anim-"));
     tmpDirs.push(tmpDir);
 
@@ -117,33 +118,40 @@ describe("Animated image guard (WebP & APNG)", () => {
 
     const app = obsidian.createMockApp(tmpDir);
     app.vault._refreshFilesFromDisk();
-    const settings = { ...DEFAULT_SETTINGS, imageEngine: "canvas" };
-    const history = new HistoryManager(app, settings, "stonepress");
-    await history.load();
-    const cm = new CompressionManager(app, settings, history);
 
-    const webpRes = await cm.compressItem({
-      file: app.vault.getAbstractFileByPath("anim.webp"),
-      type: "image",
-      size: 30,
-    });
-    assert.strictEqual(webpRes.status, "skipped");
-    assert.strictEqual(webpRes.reason, "Animated image skipped to preserve animation");
-    assert.strictEqual(history.getEntry("anim.webp"), undefined);
+    for (const engine of ["canvas", "ffmpeg"]) {
+      const settings = {
+        ...DEFAULT_SETTINGS,
+        imageEngine: engine,
+        convertImagesToWebp: false,
+      };
+      const history = new HistoryManager(app, settings, "stonepress");
+      await history.load();
+      const cm = new CompressionManager(app, settings, history);
 
-    const pngRes = await cm.compressItem({
-      file: app.vault.getAbstractFileByPath("anim.png"),
-      type: "image",
-      size: 60,
-    });
-    assert.strictEqual(pngRes.status, "skipped");
-    assert.strictEqual(pngRes.reason, "Animated image skipped to preserve animation");
-    assert.strictEqual(history.getEntry("anim.png"), undefined);
+      const webpRes = await cm.compressItem({
+        file: app.vault.getAbstractFileByPath("anim.webp"),
+        type: "image",
+        size: 30,
+      });
+      assert.strictEqual(webpRes.status, "skipped", `${engine}: animated WebP must be skipped`);
+      assert.strictEqual(webpRes.reason, "Animated image skipped to preserve animation");
+      assert.strictEqual(history.getEntry("anim.webp"), undefined);
+
+      const pngRes = await cm.compressItem({
+        file: app.vault.getAbstractFileByPath("anim.png"),
+        type: "image",
+        size: 60,
+      });
+      assert.strictEqual(pngRes.status, "skipped", `${engine}: APNG must be skipped (not failed)`);
+      assert.strictEqual(pngRes.reason, "Animated image skipped to preserve animation");
+      assert.strictEqual(history.getEntry("anim.png"), undefined);
+    }
   });
 });
 
 describe("Atomic replacement, rollback, & safe history recording", () => {
-  test("atomicReplaceDiskFile replaces cleanly with no stray temp files", async () => {
+  test("atomicReplaceDiskFile and atomicWriteBufferToDisk replace cleanly with no stray temp files", async () => {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "stonepress-atomic-"));
     tmpDirs.push(tmpDir);
 
@@ -154,6 +162,11 @@ describe("Atomic replacement, rollback, & safe history recording", () => {
 
     await atomicReplaceDiskFile(src, dst);
     assert.strictEqual(fs.readFileSync(dst, "utf8"), "NEW_CONTENT_123");
+
+    const buf = new Uint8Array(Buffer.from("ATOMIC_BUFFER_DATA")).buffer;
+    await atomicWriteBufferToDisk(buf, dst);
+    assert.strictEqual(fs.readFileSync(dst, "utf8"), "ATOMIC_BUFFER_DATA");
+
     const leftovers = fs.readdirSync(tmpDir).filter((f) => f.includes(".stonepress-tmp-"));
     assert.strictEqual(leftovers.length, 0);
   });
@@ -232,7 +245,7 @@ describe("Atomic replacement, rollback, & safe history recording", () => {
     assert.strictEqual(res.status, "compressed", "History write failure must NOT fail a completed compression");
     history.record = origRecord;
 
-    // 2. Force fileManager.renameFile to throw during wav->mp3 -> bytes must roll back to original WAV
+    // 2. Force fileManager.renameFile to throw during wav->mp3 -> bytes must roll back to original WAV (with backup enabled AND disabled)
     const origRename = app.fileManager.renameFile.bind(app.fileManager);
     app.fileManager.renameFile = async () => {
       throw new Error("Simulated rename failure");
@@ -241,6 +254,24 @@ describe("Atomic replacement, rollback, & safe history recording", () => {
     const wavRes = await cm.compressItem({ file: wavFile, type: "audio", size: wavFile.stat.size });
     assert.strictEqual(wavRes.status, "failed");
     assert.strictEqual(sha256Short(wavPath), origWavHash, "Original WAV bytes must be rolled back on rename failure");
+
+    // 3. Same rollback test with enableBackup: false
+    const noBackupCm = new CompressionManager(
+      app,
+      { ...DEFAULT_SETTINGS, enableBackup: false },
+      history
+    );
+    const noBackupRes = await noBackupCm.compressItem({
+      file: wavFile,
+      type: "audio",
+      size: wavFile.stat.size,
+    });
+    assert.strictEqual(noBackupRes.status, "failed");
+    assert.strictEqual(
+      sha256Short(wavPath),
+      origWavHash,
+      "Original WAV bytes must still be rolled back when enableBackup is false"
+    );
     app.fileManager.renameFile = origRename;
   });
 

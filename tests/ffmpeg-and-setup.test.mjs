@@ -20,6 +20,7 @@ const {
   getCandidateFfmpegPaths,
   getVideoEncodersToTry,
   mapWebmVp9Crf,
+  resolveVaapiDevice,
   testFfmpeg,
   FfmpegSetupModal,
   detectInstallGuide,
@@ -190,6 +191,23 @@ describe("WebM video compression & VAAPI hardware encoding", () => {
         ),
       /VAAPI render device/
     );
+  });
+
+  test("resolveVaapiDevice validates custom device existence and testFfmpeg reports missing custom device", async () => {
+    const missing = await resolveVaapiDevice("/dev/dri/nonexistent_renderD999");
+    assert.strictEqual(missing, null, "Nonexistent custom VAAPI device must return null");
+
+    if (HAS_FFMPEG) {
+      const res = await testFfmpeg("", "/dev/dri/nonexistent_renderD999");
+      assert.strictEqual(res.ok, true);
+      if (res.availableEncoders.includes("h264_vaapi")) {
+        assert.strictEqual(
+          res.vaapiStatus,
+          "VAAPI: no render device found",
+          "testFfmpeg must not claim a nonexistent custom VAAPI path is available"
+        );
+      }
+    }
   });
 
   test("explicit hardware encoder never silently falls back to libx264", async () => {

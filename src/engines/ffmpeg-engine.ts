@@ -312,7 +312,7 @@ export async function resolveVaapiDevice(
 ): Promise<string | null> {
   const trimmed = customDevice?.trim() ?? "";
   if (trimmed.length > 0) {
-    return trimmed;
+    return (await fileExistsOnDisk(trimmed)) ? trimmed : null;
   }
 
   try {
@@ -556,10 +556,14 @@ export async function compressWithFfmpeg(
         if (encoder === "h264_vaapi") {
           vaapiDevice = await resolveVaapiDevice(settings.vaapiDevice);
           if (!vaapiDevice) {
-            const deviceErr =
-              "No readable VAAPI render device found under /dev/dri/renderD*. Set a custom VAAPI device in settings or switch Video encoder to Auto or CPU (libx264).";
+            const customDev = settings.vaapiDevice.trim();
+            const deviceErr = customDev
+              ? `Configured VAAPI render device "${customDev}" was not found or is not accessible. Update VAAPI render device or switch Video encoder to Auto or CPU (libx264).`
+              : "No readable VAAPI render device found under /dev/dri/renderD*. Set a custom VAAPI device in settings or switch Video encoder to Auto or CPU (libx264).";
             if (settings.videoEncoder === "h264_vaapi") {
-              throw new Error(deviceErr);
+              throw new Error(
+                `Video encoder "h264_vaapi" failed: ${deviceErr}`
+              );
             }
             lastError = deviceErr;
             continue;

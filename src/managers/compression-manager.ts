@@ -1,3 +1,5 @@
+import * as fs from "fs/promises";
+import * as path from "path";
 import { App, FileSystemAdapter, TFile, normalizePath } from "obsidian";
 import { buildCompressionPreset } from "../constants";
 import {
@@ -13,8 +15,24 @@ import {
   MediaItem,
   StonePressSettings,
 } from "../types";
-import { BackupManager, atomicReplaceDiskFile } from "./backup-manager";
+import {
+  BackupManager,
+  atomicReplaceDiskFile,
+  atomicWriteBufferToDisk,
+} from "./backup-manager";
 import { HistoryManager } from "./history-manager";
+
+interface NodeFsCopyOnly {
+  copyFile(src: string, dest: string): Promise<void>;
+}
+
+interface NodePathOnly {
+  dirname(p: string): string;
+  join(...paths: string[]): string;
+}
+
+const nodeFsCopy = fs as unknown as NodeFsCopyOnly;
+const nodePathOnly = path as unknown as NodePathOnly;
 
 export interface CompressionQueueHandle {
   enqueue(items: MediaItem[]): number;
@@ -105,24 +123,32 @@ export class CompressionManager {
     }
 
     try {
+      // Unified animated WebP / APNG guard across both Canvas and FFmpeg engines
+      let preloadedImageBytes: ArrayBuffer | null = null;
+      if (type === "image") {
+        const extLower = file.extension.toLowerCase();
+        if (extLower === "webp" || extLower === "png") {
+          preloadedImageBytes = await this.app.vault.readBinary(file);
+          if (
+            (extLower === "webp" && isAnimatedWebp(preloadedImageBytes)) ||
+            (extLower === "png" && isApng(preloadedImageBytes))
+          ) {
+            return {
+              file,
+              status: "skipped",
+              originalBytes: preloadedImageBytes.byteLength,
+              newBytes: preloadedImageBytes.byteLength,
+              reason: "Animated image skipped to preserve animation",
+            };
+          }
+        }
+      }
+
       const useCanvas = type === "image" && this.settings.imageEngine === "canvas";
 
       if (useCanvas) {
-        const originalBytes = await this.app.vault.readBinary(file);
-        const extLower = file.extension.toLowerCase();
-
-        if (
-          (extLower === "webp" && isAnimatedWebp(originalBytes)) ||
-          (extLower === "png" && isApng(originalBytes))
-        ) {
-          return {
-            file,
-            status: "skipped",
-            originalBytes: originalBytes.byteLength,
-            newBytes: originalBytes.byteLength,
-            reason: "Animated image skipped to preserve animation",
-          };
-        }
+        const originalBytes =
+          preloadedImageBytes ?? (await this.app.vault.readBinary(file));
 
         const output = await compressImageWithCanvas(
           originalBytes,
@@ -146,7 +172,15 @@ export class CompressionManager {
         );
 
         this.onInternalPathWrite?.(previousPath);
-        await this.app.vault.modifyBinary(file, output.data);
+        const adapter = this.app.vault.adapter;
+        if (adapter instanceof FileSystemAdapter) {
+          await atomicWriteBufferToDisk(
+            output.data,
+            adapter.getFullPath(previousPath)
+          );
+        } else {
+          await this.app.vault.modifyBinary(file, output.data);
+        }
 
         let newPath: string | undefined;
         if (output.targetExtension.toLowerCase() !== file.extension.toLowerCase()) {
@@ -155,9 +189,16 @@ export class CompressionManager {
           try {
             await this.app.fileManager.renameFile(file, newPath);
           } catch (renameErr) {
-            await this.app.vault
-              .modifyBinary(file, originalBytes)
-              .catch(() => undefined);
+            if (adapter instanceof FileSystemAdapter) {
+              await atomicWriteBufferToDisk(
+                originalBytes,
+                adapter.getFullPath(previousPath)
+              ).catch(() => undefined);
+            } else {
+              await this.app.vault
+                .modifyBinary(file, originalBytes)
+                .catch(() => undefined);
+            }
             throw renameErr;
           }
         }
@@ -216,27 +257,44 @@ export class CompressionManager {
           inputDiskPath
         );
 
+        const needsRename =
+          output.targetExtension.toLowerCase() !== file.extension.toLowerCase();
+        let rollbackDiskPath: string | null = null;
+        if (needsRename && !this.settings.enableBackup) {
+          rollbackDiskPath = nodePathOnly.join(
+            nodePathOnly.dirname(output.outputPath),
+            "rollback-original"
+          );
+          await nodeFsCopy.copyFile(inputDiskPath, rollbackDiskPath);
+        }
+
         this.onInternalPathWrite?.(previousPath);
         await atomicReplaceDiskFile(output.outputPath, inputDiskPath);
 
         let newPath: string | undefined;
-        if (output.targetExtension.toLowerCase() !== file.extension.toLowerCase()) {
+        if (needsRename) {
           newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
           this.onInternalPathWrite?.(newPath);
           try {
             await this.app.fileManager.renameFile(file, newPath);
           } catch (renameErr) {
-            const backupMatch = await this.backupManager.findBackupForFile(file);
-            if (
-              backupMatch &&
-              this.app.vault.adapter instanceof FileSystemAdapter
-            ) {
-              const backupDiskPath = this.app.vault.adapter.getFullPath(
-                backupMatch.backupPath
-              );
-              await atomicReplaceDiskFile(backupDiskPath, inputDiskPath).catch(
+            if (rollbackDiskPath) {
+              await atomicReplaceDiskFile(rollbackDiskPath, inputDiskPath).catch(
                 () => undefined
               );
+            } else {
+              const backupMatch = await this.backupManager.findBackupForFile(file);
+              if (
+                backupMatch &&
+                this.app.vault.adapter instanceof FileSystemAdapter
+              ) {
+                const backupDiskPath = this.app.vault.adapter.getFullPath(
+                  backupMatch.backupPath
+                );
+                await atomicReplaceDiskFile(backupDiskPath, inputDiskPath).catch(
+                  () => undefined
+                );
+              }
             }
             throw renameErr;
           }
