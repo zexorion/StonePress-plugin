@@ -347,4 +347,76 @@ describe("Atomic replacement, rollback, & safe history recording", () => {
     const bkp = await bm.findBackupForFile(f1);
     assert.strictEqual(sha256Short(app.vault.adapter.getFullPath(bkp.backupPath)), origF1Hash);
   });
+
+  test("BatchSummary tracks skipReasons & skippedPngNotSmaller and showSummaryNotice shows reason + PNG->WebP tip", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "stonepress-skip-tip-"));
+    tmpDirs.push(tmpDir);
+
+    await fsp.writeFile(path.join(tmpDir, "shot.png"), Buffer.from("PNG_DATA"));
+    await fsp.writeFile(path.join(tmpDir, "anim.png"), makePng(["IHDR", "acTL", "IDAT", "IEND"]));
+
+    const app = obsidian.createMockApp(tmpDir);
+    app.vault._refreshFilesFromDisk();
+    const plugin = new StonePressPlugin(app, { id: "stonepress" });
+    plugin._data = { ...DEFAULT_SETTINGS, imageEngine: "canvas", convertImagesToWebp: false };
+    await plugin.onload();
+
+    const origCompress = CompressionManager.prototype.compressItem;
+    CompressionManager.prototype.compressItem = async function (item) {
+      if (item.file.name === "shot.png") {
+        return {
+          file: item.file,
+          status: "skipped",
+          originalBytes: 1000,
+          newBytes: 1000,
+          reason: "Compressed file is not smaller",
+        };
+      }
+      return {
+        file: item.file,
+        status: "skipped",
+        originalBytes: 1000,
+        newBytes: 1000,
+        reason: "Animated image skipped to preserve animation",
+      };
+    };
+
+    try {
+      const fShot = app.vault.getAbstractFileByPath("shot.png");
+      const fAnim = app.vault.getAbstractFileByPath("anim.png");
+      const cm = new CompressionManager(app, plugin.settings, plugin.historyManager);
+
+      // Single PNG skipped -> skipReasons: { "not smaller": 1 }, skippedPngNotSmaller: 1
+      const sum1 = await cm.compressBatch([{ file: fShot, type: "image", size: 1000 }]);
+      assert.deepStrictEqual(sum1.skipReasons, { "not smaller": 1 });
+      assert.strictEqual(sum1.skippedPngNotSmaller, 1);
+
+      obsidian.Notice.history.length = 0;
+      plugin.showSummaryNotice(sum1);
+      assert.strictEqual(obsidian.Notice.history.length, 1);
+      assert(obsidian.Notice.history[0].includes("Skipped: 1 (not smaller)"));
+      assert(obsidian.Notice.history[0].includes('Convert JPG and PNG to WebP'));
+
+      // Multiple skip reasons -> "Skipped: 2 (1 not smaller, 1 animated)"
+      const sum2 = await cm.compressBatch([
+        { file: fShot, type: "image", size: 1000 },
+        { file: fAnim, type: "image", size: 1000 },
+      ]);
+      assert.deepStrictEqual(sum2.skipReasons, { "not smaller": 1, animated: 1 });
+      assert.strictEqual(sum2.skippedPngNotSmaller, 1);
+
+      obsidian.Notice.history.length = 0;
+      plugin.showSummaryNotice(sum2);
+      assert(obsidian.Notice.history[0].includes("Skipped: 2 (1 not smaller, 1 animated)"));
+
+      // When convertImagesToWebp is true, omit the tip
+      plugin.settings.convertImagesToWebp = true;
+      obsidian.Notice.history.length = 0;
+      plugin.showSummaryNotice(sum1);
+      assert(!obsidian.Notice.history[0].includes('Convert JPG and PNG to WebP'));
+    } finally {
+      CompressionManager.prototype.compressItem = origCompress;
+      plugin.onunload();
+    }
+  });
 });

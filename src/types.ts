@@ -122,4 +122,6 @@ export interface BatchSummary {
   totalNewBytes: number;
   backupFolders: string[];
   errors: string[];
+  skipReasons?: Record<string, number>;
+  skippedPngNotSmaller?: number;
 }

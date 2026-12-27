@@ -132,6 +132,7 @@ describe("Auto-compress on paste/drop (v1.3.0)", () => {
     let statusBarWasVisibleDuringRun = false;
     const openedModals = [];
     obsidian.Modal._onOpenHook = (m) => openedModals.push(m);
+    obsidian.Notice.history.length = 0;
 
     const compressedPaths = [];
     const origCompress = CompressionManager.prototype.compressItem;
@@ -161,6 +162,11 @@ describe("Auto-compress on paste/drop (v1.3.0)", () => {
       assert.strictEqual(statusBarWasVisibleDuringRun, true, "Status Bar must show live progress during silent auto-compress");
       assert(!openedModals.some((m) => m instanceof ProgressModal), "Auto-compress must NOT pop open ProgressModal");
       assert(statusBar.hasClass("is-hidden"), "Status Bar must hide cleanly after silent job finishes");
+      assert.strictEqual(
+        obsidian.Notice.history.length,
+        0,
+        "Silent auto-compress success must NOT pop a summary Notice"
+      );
     } finally {
       CompressionManager.prototype.compressItem = origCompress;
       obsidian.Modal._onOpenHook = null;
@@ -308,6 +314,61 @@ describe("Auto-compress on paste/drop (v1.3.0)", () => {
       assert.strictEqual(compressedPaths.length, 0, "Cleared timer must never fire compression after unload");
     } finally {
       CompressionManager.prototype.compressItem = origCompress;
+    }
+  });
+
+  test("silent auto-compress surfaces failure Notice and rate-limited PNG->WebP tip Notice when PNG is skipped", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "stonepress-auto-notices-"));
+    tmpDirs.push(tmpDir);
+    const app = obsidian.createMockApp(tmpDir);
+
+    const plugin = new StonePressPlugin(app, { id: "stonepress" });
+    plugin._data = {
+      ...DEFAULT_SETTINGS,
+      imageEngine: "canvas",
+      convertImagesToWebp: false,
+      autoCompressOnAdd: true,
+      autoCompressImages: true,
+      autoCompressDelayMs: 300,
+    };
+    await plugin.onload();
+
+    const origCompress = CompressionManager.prototype.compressItem;
+    CompressionManager.prototype.compressItem = async function (item) {
+      if (item.file.name.startsWith("fail")) {
+        return { file: item.file, status: "failed", originalBytes: 100, newBytes: 100, reason: "Boom" };
+      }
+      return {
+        file: item.file,
+        status: "skipped",
+        originalBytes: 100,
+        newBytes: 100,
+        reason: "Compressed file is not smaller",
+      };
+    };
+
+    try {
+      // 1. Pasted PNG skipped with convertImagesToWebp: false -> emits concise WebP tip Notice
+      obsidian.Notice.history.length = 0;
+      const png = await createTempFile(app, tmpDir, "Inbox/screen.png");
+      await plugin.runCompressionBatch([{ file: png, type: "image", size: png.stat.size }], { silent: true });
+      assert.strictEqual(obsidian.Notice.history.length, 1);
+      assert(obsidian.Notice.history[0].includes("Skipped PNG (not smaller)"));
+      assert(obsidian.Notice.history[0].includes("Convert JPG and PNG to WebP"));
+
+      // Second skipped PNG right away is rate-limited (no spam)
+      await plugin.runCompressionBatch([{ file: png, type: "image", size: png.stat.size }], { silent: true });
+      assert.strictEqual(obsidian.Notice.history.length, 1);
+
+      // 2. Failure in silent mode STILL emits summary Notice so errors are never hidden
+      obsidian.Notice.history.length = 0;
+      const bad = await createTempFile(app, tmpDir, "Inbox/fail.jpg");
+      await plugin.runCompressionBatch([{ file: bad, type: "image", size: bad.stat.size }], { silent: true });
+      assert.strictEqual(obsidian.Notice.history.length, 1);
+      assert(obsidian.Notice.history[0].includes("Failed: 1"));
+    } finally {
+      CompressionManager.prototype.compressItem = origCompress;
+      plugin.onunload();
     }
   });
 });

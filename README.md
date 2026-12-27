@@ -36,7 +36,7 @@ StonePress is an all-in-one local media compressor for Obsidian — shrink **ima
 - **Audio & Voice Notes (`m4a`, `opus`, `mp3`, `wav`)** — per-format bitrates, optional mono downmix (great for voice recordings), and optional `.wav` → `.mp3` conversion.
 
 **Safe by Design (Zero Data Loss)**
-- **Collision-Safe Backups** — originals are backed up before replacement using path-safe folder labels (`.trash/<Folder>_Org` / `.trash/<Parent__Child>_Org`), preserving your true pre-first-compression original even across re-compressions.
+- **Collision-Safe Backups** — originals are backed up before replacement using path-safe folder labels (`.trash/__root_Org` for vault-root files, `.trash/<Folder>_Org`, or `.trash/<Parent__Child>_Org`), preserving your true pre-first-compression original even across re-compressions.
 - **One-Click Restore** — restore any backed-up file directly from the File Explorer right-click menu or Command Palette, automatically reversing format conversions (`WebP → PNG/JPG`, `MP3 → WAV`) and updating vault links, with a safety prompt if the file was edited after compression.
 - **Atomic Replacement & Skip-if-Larger** — files are written via sibling temp files and atomic renames (with rollback on rename failure), and originals are kept whenever compression does not reduce size.
 
@@ -78,7 +78,7 @@ You can also right-click any folder or supported media file in the File Explorer
 ## <img src="assets/bonefire.gif" width="40"> Safety & Privacy
 
 - **100% Local** — all compression and hashing run locally on your machine via the built-in Canvas API or your local FFmpeg binary. No files or metadata ever leave your device.
-- **Non-destructive by default** — originals are preserved in your configured backup directory (`.trash/<Folder>_Org`) and remain intact even after you restore them.
+- **Non-destructive by default** — originals are preserved in your configured backup directory (`.trash/__root_Org` for vault-root files, `.trash/<Folder>_Org` for folders) and remain intact even after you restore them.
 
 ## <img src="assets/bonefire.gif" width="40"> License
 

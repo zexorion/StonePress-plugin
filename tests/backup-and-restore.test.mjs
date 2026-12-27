@@ -111,6 +111,24 @@ describe("Collision-safe backups & one-click restore", () => {
       fs.readFileSync(path.join(tmpDir, ".trash/Archive__Projects_Org/a.png")),
       bytes2
     );
+
+    // Atomic backupOriginal (buffer path) also writes cleanly with zero stray temp files
+    await fsp.mkdir(path.join(tmpDir, "CanvasDir"), { recursive: true });
+    await fsp.writeFile(path.join(tmpDir, "CanvasDir/b.png"), bytes1);
+    app.vault._refreshFilesFromDisk();
+    const f3 = app.vault.getAbstractFileByPath("CanvasDir/b.png");
+    const label3 = await bm.backupOriginal(f3, bytes1.buffer.slice(bytes1.byteOffset, bytes1.byteOffset + bytes1.byteLength));
+    assert.strictEqual(label3, "CanvasDir_Org");
+    assert.deepStrictEqual(
+      fs.readFileSync(path.join(tmpDir, ".trash/CanvasDir_Org/b.png")),
+      bytes1
+    );
+    for (const dir of ["Projects_Org", "Archive__Projects_Org", "CanvasDir_Org"]) {
+      const leftovers = fs
+        .readdirSync(path.join(tmpDir, ".trash", dir))
+        .filter((f) => f.includes(".stonepress-tmp-"));
+      assert.strictEqual(leftovers.length, 0, `No stray temp files in ${dir}`);
+    }
   });
 
   test("findBackupForFile falls back to legacy <Parent>_Org and restores same-ext, webp->png, and mp3->wav", async () => {
@@ -234,14 +252,58 @@ describe("Collision-safe backups & one-click restore", () => {
       assert.strictEqual(plugin.historyManager.getEntry("Docs/pic.jpg"), undefined);
       assert(fs.existsSync(path.join(tmpDir, ".trash/Docs_Org/pic.jpg")), "Backup file must remain intact");
 
-      // Legacy / untracked restore (no history entry) ALSO prompts confirmation modal showing backup path & size
+      // Already-restored file (same ext & size, no history) -> restoreSingleFile refuses cleanly without modal
+      opened.length = 0;
+      obsidian.Notice.history.length = 0;
+      app.vault._syncFileStat(file);
+      await plugin.restoreSingleFile(file);
+      assert.strictEqual(opened.length, 0, "Already-restored file must not open restore modal");
+      assert(
+        obsidian.Notice.history.some((m) => m.includes("already matches its original backup")),
+        "Should inform user that file already matches backup"
+      );
+
+      // Same-size file WITH a tracked history entry (e.g. skipIfLarger: false) IS still restorable
+      await plugin.historyManager.record(file, origBytes.length, "img:canvas:q0.75");
+      const bmCheck = new BackupManager(app, plugin.settings);
+      assert.strictEqual(bmCheck.canRestoreFromBackupSync(file, plugin.historyManager), true);
+      assert.strictEqual(await bmCheck.canRestoreFromBackup(file, plugin.historyManager), true);
+      plugin.historyManager.remove(file.path);
+
+      // Compressed untracked/legacy file (smaller than backup, no history) -> prompts confirmation modal showing backup path
+      await fsp.writeFile(path.join(tmpDir, "Docs/pic.jpg"), Buffer.from("SMALL_UNTRACKED"));
+      app.vault._syncFileStat(file);
       opened.length = 0;
       await plugin.restoreSingleFile(file);
-      assert.strictEqual(opened.length, 1, "Untracked/legacy restore must show confirmation modal");
+      assert.strictEqual(opened.length, 1, "Untracked/legacy compressed restore must show confirmation modal");
       assert(opened[0] instanceof RestoreConfirmModal);
       const modalText = opened[0].contentEl.findAll(() => true).map((e) => e.textContent).join(" ");
       assert(modalText.includes(".trash/Docs_Org/pic.jpg"), "Modal must display backup path");
       opened[0].close();
+
+      // Command Palette restoreActiveOrNoteMedia skips already-restored files in note
+      await fsp.writeFile(path.join(tmpDir, "Docs/pic.jpg"), origBytes);
+      app.vault._syncFileStat(file);
+      const noteFile = new obsidian.TFile(app.vault, "Docs/note.md", { ctime: 1, mtime: 1, size: 20 });
+      await fsp.writeFile(path.join(tmpDir, "Docs/note.md"), "![[pic.jpg]]");
+      app.vault._registerFile(noteFile);
+      const origGetActive = app.workspace.getActiveFile;
+      const origResolve = app.metadataCache.getFirstLinkpathDest;
+      app.workspace.getActiveFile = () => noteFile;
+      app.metadataCache.getFirstLinkpathDest = () => file;
+      opened.length = 0;
+      obsidian.Notice.history.length = 0;
+      try {
+        await plugin.restoreActiveOrNoteMedia();
+        assert.strictEqual(opened.length, 0, "Command Palette must not offer already-restored media");
+        assert(
+          obsidian.Notice.history.some((m) => m.includes("No restorable media backups found")),
+          "Command Palette should report no restorable backups when already restored"
+        );
+      } finally {
+        app.workspace.getActiveFile = origGetActive;
+        app.metadataCache.getFirstLinkpathDest = origResolve;
+      }
     } finally {
       obsidian.Modal._onOpenHook = null;
     }

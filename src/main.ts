@@ -67,6 +67,7 @@ class RestorePickerModal extends FuzzySuggestModal<RestoreCandidate> {
 
 const SUPPRESS_TTL_MS = 5000;
 const AUTO_FFMPEG_NOTICE_COOLDOWN_MS = 60000;
+const AUTO_PNG_TIP_COOLDOWN_MS = 60000;
 const STABILITY_CHECK_MS = 100;
 const MAX_STABILITY_RETRIES = 3;
 
@@ -83,6 +84,7 @@ export default class StonePressPlugin extends Plugin {
   private readonly pendingAutoTimers = new Map<string, number>();
   private readonly suppressedPaths = new Map<string, number>();
   private lastAutoFfmpegNoticeAt = 0;
+  private lastAutoPngTipNoticeAt = 0;
 
   async onload(): Promise<void> {
     this.unloading = false;
@@ -155,7 +157,7 @@ export default class StonePressPlugin extends Plugin {
                 });
             });
             const backupManager = new BackupManager(this.app, this.settings);
-            if (backupManager.canRestoreFromBackupSync(file)) {
+            if (backupManager.canRestoreFromBackupSync(file, this.historyManager)) {
               menu.addItem((item) => {
                 item
                   .setTitle("Restore original from backup")
@@ -560,6 +562,13 @@ export default class StonePressPlugin extends Plugin {
       return;
     }
 
+    if (
+      !(await backupManager.canRestoreFromBackup(file, this.historyManager))
+    ) {
+      new Notice("This file already matches its original backup.");
+      return;
+    }
+
     const hasHistoryEntry = Boolean(this.historyManager.getEntry(file.path));
     const modified = hasHistoryEntry
       ? await this.isExternallyModified(file)
@@ -620,6 +629,14 @@ export default class StonePressPlugin extends Plugin {
     const backupManager = new BackupManager(this.app, this.settings);
     const candidates: RestoreCandidate[] = [];
     for (const item of items) {
+      if (
+        !(await backupManager.canRestoreFromBackup(
+          item.file,
+          this.historyManager
+        ))
+      ) {
+        continue;
+      }
       const backup = await backupManager.findBackupForFile(item.file);
       if (backup) {
         candidates.push({ file: item.file, backup });
@@ -627,7 +644,7 @@ export default class StonePressPlugin extends Plugin {
     }
 
     if (candidates.length === 0) {
-      new Notice("No backed-up media files found in this note.");
+      new Notice("No restorable media backups found in this note.");
       return;
     }
 
@@ -807,8 +824,23 @@ export default class StonePressPlugin extends Plugin {
     }
 
     if (!this.unloading) {
-      if (!silent || summary.compressed > 0 || summary.failed > 0) {
+      if (!silent) {
         this.showSummaryNotice(summary);
+      } else if (summary.failed > 0) {
+        this.showSummaryNotice(summary);
+      } else if (
+        summary.compressed === 0 &&
+        (summary.skippedPngNotSmaller ?? 0) > 0 &&
+        !this.settings.convertImagesToWebp
+      ) {
+        const now = Date.now();
+        if (now - this.lastAutoPngTipNoticeAt > AUTO_PNG_TIP_COOLDOWN_MS) {
+          this.lastAutoPngTipNoticeAt = now;
+          new Notice(
+            'StonePress: Skipped PNG (not smaller). Tip: Enable "Convert JPG and PNG to WebP" in StonePress settings to shrink PNG files.',
+            7000
+          );
+        }
       }
     }
   }
@@ -831,7 +863,19 @@ export default class StonePressPlugin extends Plugin {
     }
 
     if (summary.skipped > 0) {
-      lines.push(`Skipped: ${summary.skipped}`);
+      const entries = Object.entries(summary.skipReasons ?? {}).filter(
+        ([, count]) => count > 0
+      );
+      if (entries.length === 1) {
+        lines.push(`Skipped: ${summary.skipped} (${entries[0][0]})`);
+      } else if (entries.length > 1) {
+        const detail = entries
+          .map(([reason, count]) => `${count} ${reason}`)
+          .join(", ");
+        lines.push(`Skipped: ${summary.skipped} (${detail})`);
+      } else {
+        lines.push(`Skipped: ${summary.skipped}`);
+      }
     }
     if (summary.failed > 0) {
       lines.push(`Failed: ${summary.failed}`);
@@ -842,6 +886,14 @@ export default class StonePressPlugin extends Plugin {
     }
     if (summary.backupFolders.length > 0) {
       lines.push(`Backup: ${summary.backupFolders.join(", ")}`);
+    }
+    if (
+      (summary.skippedPngNotSmaller ?? 0) > 0 &&
+      !this.settings.convertImagesToWebp
+    ) {
+      lines.push(
+        'Tip: Enable "Convert JPG and PNG to WebP" in StonePress settings to shrink PNG files.'
+      );
     }
 
     new Notice(lines.join("\n"), 10000);

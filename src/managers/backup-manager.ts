@@ -274,14 +274,20 @@ export class BackupManager {
   }
 
   /**
-   * Returns true only if a backup exists AND differs from the current file
-   * (either different extension or different byte size — hides Restore when already restored).
+   * Returns true if a restorable backup exists:
+   * - Always true when a backup exists and `historyManager` has a tracked entry for this file.
+   * - Otherwise true when any matching backup differs in extension or byte size (hides Restore when already restored).
    */
-  canRestoreFromBackupSync(file: TFile): boolean {
+  canRestoreFromBackupSync(
+    file: TFile,
+    historyManager?: HistoryManager
+  ): boolean {
     const adapter = this.app.vault.adapter;
     if (!(adapter instanceof FileSystemAdapter)) {
       return false;
     }
+
+    const hasHistoryEntry = Boolean(historyManager?.getEntry(file.path));
 
     let currentSize = file.stat.size;
     try {
@@ -301,17 +307,52 @@ export class BackupManager {
       if (!nodeFsSync.existsSync(diskPath)) {
         continue;
       }
+      if (hasHistoryEntry) {
+        return true;
+      }
       try {
         const backupSize = nodeFsSync.statSync(diskPath).size;
         const sameExt =
           candidate.backupExtension.toLowerCase() ===
           file.extension.toLowerCase();
-        if (sameExt && currentSize === backupSize) {
-          return false;
+        if (!sameExt || currentSize !== backupSize) {
+          return true;
         }
-        return true;
       } catch {
         continue;
+      }
+    }
+    return false;
+  }
+
+  async canRestoreFromBackup(
+    file: TFile,
+    historyManager?: HistoryManager
+  ): Promise<boolean> {
+    const adapter = this.app.vault.adapter;
+    const hasHistoryEntry = Boolean(historyManager?.getEntry(file.path));
+    const currentStat = await adapter.stat(file.path);
+    const currentSize = currentStat?.size ?? file.stat.size;
+
+    for (const candidate of this.getBackupCandidatePaths(file)) {
+      if (this.isLegacyCandidateOwnedByTopLevelFile(file, candidate)) {
+        continue;
+      }
+      if (!(await adapter.exists(candidate.backupPath))) {
+        continue;
+      }
+      if (hasHistoryEntry) {
+        return true;
+      }
+      const backupStat = await adapter.stat(candidate.backupPath);
+      if (!backupStat) {
+        continue;
+      }
+      const sameExt =
+        candidate.backupExtension.toLowerCase() ===
+        file.extension.toLowerCase();
+      if (!sameExt || currentSize !== backupStat.size) {
+        return true;
       }
     }
     return false;
@@ -378,7 +419,14 @@ export class BackupManager {
       await adapter.mkdir(dirPath);
     }
 
-    await adapter.writeBinary(backupPath, originalBytes);
+    if (adapter instanceof FileSystemAdapter) {
+      await atomicWriteBufferToDisk(
+        originalBytes,
+        adapter.getFullPath(backupPath)
+      );
+    } else {
+      await adapter.writeBinary(backupPath, originalBytes);
+    }
     return label;
   }
 
@@ -414,7 +462,7 @@ export class BackupManager {
     }
 
     const backupDiskPath = adapter.getFullPath(backupPath);
-    await nodeFs.copyFile(sourceDiskPath, backupDiskPath);
+    await atomicReplaceDiskFile(sourceDiskPath, backupDiskPath);
     return label;
   }
 

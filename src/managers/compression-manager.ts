@@ -34,6 +34,23 @@ interface NodePathOnly {
 const nodeFsCopy = fs as unknown as NodeFsCopyOnly;
 const nodePathOnly = path as unknown as NodePathOnly;
 
+function normalizeSkipReasonLabel(reason?: string): string {
+  switch (reason) {
+    case "Compressed file is not smaller":
+      return "not smaller";
+    case "Animated image skipped to preserve animation":
+      return "animated";
+    case "Already compressed":
+      return "already compressed";
+    case "WAV conversion disabled":
+      return "WAV disabled";
+    case "Cancelled":
+      return "cancelled";
+    default:
+      return reason && reason.trim().length > 0 ? reason.trim() : "other";
+  }
+}
+
 export interface CompressionQueueHandle {
   enqueue(items: MediaItem[]): number;
   hasPath(filePath: string): boolean;
@@ -383,6 +400,8 @@ export class CompressionManager {
     let finished = false;
     const backupFolders = new Set<string>();
     const errors: string[] = [];
+    const skipReasons: Record<string, number> = {};
+    let skippedPngNotSmaller = 0;
 
     for (const item of initialItems) {
       const normPath = normalizePath(item.file.path);
@@ -467,6 +486,14 @@ export class CompressionManager {
             }
           } else if (res.status === "skipped") {
             skipped++;
+            const reasonLabel = normalizeSkipReasonLabel(res.reason);
+            skipReasons[reasonLabel] = (skipReasons[reasonLabel] ?? 0) + 1;
+            if (
+              res.reason === "Compressed file is not smaller" &&
+              item.file.extension.toLowerCase() === "png"
+            ) {
+              skippedPngNotSmaller++;
+            }
           } else {
             failed++;
             errors.push(`${item.file.name}: ${res.reason ?? "Unknown error"}`);
@@ -499,6 +526,8 @@ export class CompressionManager {
         totalNewBytes,
         backupFolders: Array.from(backupFolders),
         errors,
+        skipReasons,
+        skippedPngNotSmaller,
       };
     };
 
