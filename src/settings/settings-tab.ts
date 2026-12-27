@@ -1,7 +1,70 @@
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, Modal, Notice, PluginSettingTab, Setting } from "obsidian";
+import { formatBytes } from "../constants";
 import { testFfmpeg } from "../engines/ffmpeg-engine";
 import StonePressPlugin from "../main";
+import { BackupManager } from "../managers/backup-manager";
 import { ImageEngine, VideoEncoder } from "../types";
+
+class ClearHistoryModal extends Modal {
+  constructor(
+    app: App,
+    private readonly trackedCount: number,
+    private readonly onConfirm: () => void
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.modalEl.addClass(
+      "stonepress-modal-container",
+      "stonepress-recompress-modal-container"
+    );
+    contentEl.addClass("stonepress-modal");
+
+    this.titleEl.setText("Clear compression history");
+
+    const desc = contentEl.createDiv({
+      cls: "stonepress-banner stonepress-banner-warning",
+    });
+    desc.setText(
+      `Remove all ${this.trackedCount} tracked ${this.trackedCount === 1 ? "entry" : "entries"} from the compression history index? Your media files and backups will not be modified.`
+    );
+
+    const footer = contentEl.createDiv({
+      cls: "stonepress-footer stonepress-recompress-footer",
+    });
+    const btnGroup = footer.createDiv({ cls: "stonepress-footer-buttons" });
+
+    const clearBtn = btnGroup.createEl("button", {
+      text: "Clear history",
+      cls: "mod-warning",
+    });
+    clearBtn.addEventListener("click", () => {
+      this.close();
+      this.onConfirm();
+    });
+
+    const cancelBtn = btnGroup.createEl("button", {
+      text: "Cancel",
+      cls: "mod-cta",
+    });
+    cancelBtn.addEventListener("click", () => {
+      this.close();
+    });
+
+    cancelBtn.focus();
+  }
+
+  onClose(): void {
+    this.modalEl.removeClass(
+      "stonepress-modal-container",
+      "stonepress-recompress-modal-container"
+    );
+    this.contentEl.empty();
+  }
+}
 
 export class StonePressSettingTab extends PluginSettingTab {
   constructor(
@@ -75,7 +138,9 @@ export class StonePressSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Convert JPG and PNG to WebP")
-      .setDesc("Convert images to WebP format and automatically update all links across your vault.")
+      .setDesc(
+        "Recommended for PNG screenshots (lossless PNGs rarely shrink without format conversion). Converts JPG and PNG to WebP for much smaller files with minimal quality loss and automatically updates all vault links."
+      )
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.convertImagesToWebp)
@@ -280,6 +345,102 @@ export class StonePressSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           })
       );
+
+    new Setting(containerEl)
+      .setName("Remember compressed files")
+      .setDesc(
+        "Track compressed files in a lightweight local index so already-compressed files are detected even after backups are removed."
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.trackCompressionHistory)
+          .onChange(async (value) => {
+            this.plugin.settings.trackCompressionHistory = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    const historySetting = new Setting(containerEl).setName(
+      "Compression history"
+    );
+    historySetting.settingEl.addClass("stonepress-history-setting");
+
+    const refreshHistoryDesc = (): void => {
+      const stats = this.plugin.historyManager.getStats();
+      const label = stats.count === 1 ? "tracked file" : "tracked files";
+      historySetting.setDesc(
+        `${stats.count} ${label} · ${formatBytes(stats.bytes)}`
+      );
+    };
+    refreshHistoryDesc();
+
+    historySetting
+      .addButton((btn) =>
+        btn.setButtonText("Import from backups").onClick(async () => {
+          btn.setDisabled(true);
+          btn.setButtonText("Importing...");
+          try {
+            const backupManager = new BackupManager(
+              this.app,
+              this.plugin.settings
+            );
+            const res =
+              await this.plugin.historyManager.importFromBackups(backupManager);
+            refreshHistoryDesc();
+            if (res.imported > 0) {
+              const extra =
+                res.skipped > 0 ? ` (${res.skipped} already tracked)` : "";
+              new Notice(
+                `Imported ${res.imported} compressed ${res.imported === 1 ? "file" : "files"} from backups${extra}.`
+              );
+            } else if (res.skipped > 0) {
+              new Notice(
+                `All ${res.skipped} backed-up ${res.skipped === 1 ? "file is" : "files are"} already tracked.`
+              );
+            } else {
+              new Notice("No matching compressed files found in backups.");
+            }
+          } finally {
+            btn.setDisabled(false);
+            btn.setButtonText("Import from backups");
+          }
+        })
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Prune missing").onClick(async () => {
+          btn.setDisabled(true);
+          try {
+            const pruned = await this.plugin.historyManager.pruneMissing();
+            refreshHistoryDesc();
+            if (pruned > 0) {
+              new Notice(
+                `Removed ${pruned} missing ${pruned === 1 ? "entry" : "entries"} from compression history.`
+              );
+            } else {
+              new Notice("Compression history is already up to date.");
+            }
+          } finally {
+            btn.setDisabled(false);
+          }
+        })
+      )
+      .addButton((btn) => {
+        btn.setButtonText("Clear history");
+        btn.buttonEl.addClass("mod-warning");
+        btn.onClick(() => {
+          const stats = this.plugin.historyManager.getStats();
+          if (stats.count === 0) {
+            new Notice("Compression history is already empty.");
+            return;
+          }
+          new ClearHistoryModal(this.app, stats.count, () => {
+            void this.plugin.historyManager.clear().then(() => {
+              refreshHistoryDesc();
+              new Notice("Compression history cleared.");
+            });
+          }).open();
+        });
+      });
 
     new Setting(containerEl)
       .setName("Excluded folders")

@@ -24,6 +24,38 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+export function buildCompressionPreset(
+  type: MediaType,
+  targetExtension: string,
+  settings: StonePressSettings
+): string {
+  const ext = targetExtension.toLowerCase();
+  if (type === "audio") {
+    const bitrate =
+      ext === "m4a"
+        ? settings.audioBitrateM4a
+        : ext === "opus"
+          ? settings.audioBitrateOpus
+          : settings.audioBitrateMp3;
+    const channels = settings.audioMono ? "mono" : "stereo";
+    return `${ext}:${bitrate}k:${channels}`;
+  }
+
+  if (type === "image") {
+    const quality = Number(settings.imageQuality.toFixed(2));
+    const parts = [`img`, settings.imageEngine, `q${quality}`];
+    if (ext === "webp" && settings.convertImagesToWebp) {
+      parts.push("webp");
+    }
+    if (settings.imageMaxWidth > 0 || settings.imageMaxHeight > 0) {
+      parts.push(`${settings.imageMaxWidth}x${settings.imageMaxHeight}`);
+    }
+    return parts.join(":");
+  }
+
+  return `vid:crf${Math.round(settings.videoQuality)}:a${settings.videoAudioBitrate}k`;
+}
+
 export const DEFAULT_SETTINGS: StonePressSettings = {
   imageEngine: "canvas",
   imageQuality: 0.75,
@@ -46,5 +78,6 @@ export const DEFAULT_SETTINGS: StonePressSettings = {
   backupFolder: ".trash",
   skipIfAlreadyBackedUp: true,
   skipIfLarger: true,
+  trackCompressionHistory: true,
   excludeFolders: [".trash"],
 };

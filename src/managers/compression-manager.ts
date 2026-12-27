@@ -1,13 +1,8 @@
 import * as fs from "fs/promises";
 import { App, FileSystemAdapter, TFile, normalizePath } from "obsidian";
+import { buildCompressionPreset } from "../constants";
 import { compressImageWithCanvas } from "../engines/canvas-engine";
 import { compressWithFfmpeg } from "../engines/ffmpeg-engine";
-
-interface NodeFsCopy {
-  copyFile(src: string, dest: string): Promise<void>;
-}
-
-const nodeFs = fs as unknown as NodeFsCopy;
 import {
   BatchProgress,
   BatchSummary,
@@ -16,15 +11,33 @@ import {
   StonePressSettings,
 } from "../types";
 import { BackupManager } from "./backup-manager";
+import { HistoryManager } from "./history-manager";
+
+interface NodeFsCopy {
+  copyFile(src: string, dest: string): Promise<void>;
+}
+
+const nodeFs = fs as unknown as NodeFsCopy;
+
+export interface CompressionQueueHandle {
+  enqueue(items: MediaItem[]): number;
+  cancel(): void;
+  getProgress(): BatchProgress;
+  isCancelling(): boolean;
+  promise: Promise<BatchSummary>;
+}
 
 export class CompressionManager {
   private readonly backupManager: BackupManager;
+  private readonly historyManager: HistoryManager;
 
   constructor(
     private readonly app: App,
-    private readonly settings: StonePressSettings
+    private readonly settings: StonePressSettings,
+    historyManager?: HistoryManager
   ) {
     this.backupManager = new BackupManager(app, settings);
+    this.historyManager = historyManager ?? new HistoryManager(app, settings);
   }
 
   private getDiskPath(file: TFile): string {
@@ -55,7 +68,9 @@ export class CompressionManager {
     signal?: AbortSignal
   ): Promise<CompressionResult> {
     const { file, type } = item;
-    const originalSize = file.stat.size;
+    const previousPath = normalizePath(file.path);
+    const freshStat = await this.app.vault.adapter.stat(previousPath);
+    const originalSize = freshStat?.size ?? file.stat.size;
 
     if (signal?.aborted) {
       return {
@@ -77,15 +92,17 @@ export class CompressionManager {
       };
     }
 
-    const alreadyDone = await this.backupManager.shouldSkipAlreadyCompressed(file);
-    if (alreadyDone) {
-      return {
-        file,
-        status: "skipped",
-        originalBytes: originalSize,
-        newBytes: originalSize,
-        reason: "Already compressed",
-      };
+    if (!item.forceRecompress) {
+      const lookup = await this.historyManager.lookup(file, this.backupManager);
+      if (lookup.alreadyCompressed) {
+        return {
+          file,
+          status: "skipped",
+          originalBytes: originalSize,
+          newBytes: originalSize,
+          reason: "Already compressed",
+        };
+      }
     }
 
     try {
@@ -121,6 +138,18 @@ export class CompressionManager {
           newPath = this.buildUniqueRenamedPath(file, output.targetExtension);
           await this.app.fileManager.renameFile(file, newPath);
         }
+
+        const preset = buildCompressionPreset(
+          type,
+          output.targetExtension,
+          this.settings
+        );
+        await this.historyManager.record(
+          file,
+          originalBytes.byteLength,
+          preset,
+          previousPath
+        );
 
         return {
           file,
@@ -165,6 +194,18 @@ export class CompressionManager {
           await this.app.fileManager.renameFile(file, newPath);
         }
 
+        const preset = buildCompressionPreset(
+          type,
+          output.targetExtension,
+          this.settings
+        );
+        await this.historyManager.record(
+          file,
+          originalSize,
+          preset,
+          previousPath
+        );
+
         return {
           file,
           status: "compressed",
@@ -197,60 +238,174 @@ export class CompressionManager {
     }
   }
 
-  async compressBatch(
-    items: MediaItem[],
+  startQueue(
+    initialItems: MediaItem[],
     onProgress?: (progress: BatchProgress) => void,
-    signal?: AbortSignal
-  ): Promise<BatchSummary> {
+    externalSignal?: AbortSignal
+  ): CompressionQueueHandle {
+    const controller = new AbortController();
+    const onExternalAbort = (): void => {
+      controller.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+
+    const queue: MediaItem[] = [];
+    const pendingPaths = new Set<string>();
+    let activePath: string | null = null;
+    let total = 0;
+    let current = 0;
     let compressed = 0;
     let skipped = 0;
     let failed = 0;
     let totalOriginalBytes = 0;
     let totalNewBytes = 0;
+    let finished = false;
     const backupFolders = new Set<string>();
     const errors: string[] = [];
 
-    for (let i = 0; i < items.length; i++) {
-      if (signal?.aborted) {
-        break;
+    for (const item of initialItems) {
+      const normPath = normalizePath(item.file.path);
+      if (pendingPaths.has(normPath)) continue;
+      pendingPaths.add(normPath);
+      queue.push(item);
+      total++;
+    }
+
+    let latestProgress: BatchProgress = {
+      current: 0,
+      total,
+      currentFile: queue[0]?.file.name ?? "",
+      compressed: 0,
+      skipped: 0,
+      failed: 0,
+    };
+
+    const emitProgress = (): void => {
+      onProgress?.({ ...latestProgress });
+    };
+
+    const enqueue = (newItems: MediaItem[]): number => {
+      if (finished || controller.signal.aborted) {
+        return 0;
+      }
+      let added = 0;
+      for (const item of newItems) {
+        const normPath = normalizePath(item.file.path);
+        if (normPath === activePath || pendingPaths.has(normPath)) {
+          continue;
+        }
+        pendingPaths.add(normPath);
+        queue.push(item);
+        total++;
+        added++;
+      }
+      if (added > 0) {
+        latestProgress = {
+          ...latestProgress,
+          total,
+        };
+        emitProgress();
+      }
+      return added;
+    };
+
+    const run = async (): Promise<BatchSummary> => {
+      try {
+        while (queue.length > 0) {
+          if (controller.signal.aborted) {
+            break;
+          }
+
+          const item = queue.shift();
+          if (!item) break;
+
+          const normPath = normalizePath(item.file.path);
+          pendingPaths.delete(normPath);
+          activePath = normPath;
+          current++;
+
+          latestProgress = {
+            current,
+            total,
+            currentFile: item.file.name,
+            compressed,
+            skipped,
+            failed,
+          };
+          emitProgress();
+
+          const res = await this.compressItem(item, controller.signal);
+          activePath = null;
+
+          if (res.status === "compressed") {
+            compressed++;
+            totalOriginalBytes += res.originalBytes;
+            totalNewBytes += res.newBytes;
+            if (res.backupFolderLabel) {
+              backupFolders.add(res.backupFolderLabel);
+            }
+          } else if (res.status === "skipped") {
+            skipped++;
+          } else {
+            failed++;
+            errors.push(`${item.file.name}: ${res.reason ?? "Unknown error"}`);
+          }
+
+          latestProgress = {
+            current,
+            total,
+            currentFile: item.file.name,
+            compressed,
+            skipped,
+            failed,
+          };
+          emitProgress();
+        }
+      } finally {
+        finished = true;
+        activePath = null;
+        pendingPaths.clear();
+        externalSignal?.removeEventListener("abort", onExternalAbort);
+        await this.historyManager.saveIfDirty();
       }
 
-      const item = items[i];
-      onProgress?.({
-        current: i + 1,
-        total: items.length,
-        currentFile: item.file.name,
+      return {
         compressed,
         skipped,
         failed,
-      });
+        cancelled: controller.signal.aborted,
+        totalOriginalBytes,
+        totalNewBytes,
+        backupFolders: Array.from(backupFolders),
+        errors,
+      };
+    };
 
-      const res = await this.compressItem(item, signal);
-
-      if (res.status === "compressed") {
-        compressed++;
-        totalOriginalBytes += res.originalBytes;
-        totalNewBytes += res.newBytes;
-        if (res.backupFolderLabel) {
-          backupFolders.add(res.backupFolderLabel);
-        }
-      } else if (res.status === "skipped") {
-        skipped++;
-      } else {
-        failed++;
-        errors.push(`${item.file.name}: ${res.reason ?? "Unknown error"}`);
-      }
-    }
+    const promise = run();
 
     return {
-      compressed,
-      skipped,
-      failed,
-      cancelled: Boolean(signal?.aborted),
-      totalOriginalBytes,
-      totalNewBytes,
-      backupFolders: Array.from(backupFolders),
-      errors,
+      enqueue,
+      cancel: () => controller.abort(),
+      getProgress: () => ({ ...latestProgress }),
+      isCancelling: () => controller.signal.aborted,
+      promise,
     };
+  }
+
+  async compressBatch(
+    items: MediaItem[],
+    onProgress?: (progress: BatchProgress) => void,
+    signal?: AbortSignal
+  ): Promise<BatchSummary> {
+    const handle = this.startQueue(items, onProgress, signal);
+    return await handle.promise;
   }
 }

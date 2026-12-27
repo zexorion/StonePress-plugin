@@ -37,6 +37,7 @@ const context = await esbuild.context({
     "@lezer/highlight",
     "@lezer/lr",
     "child_process",
+    "crypto",
     "fs",
     "os",
     "path",

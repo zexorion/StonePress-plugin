@@ -58,6 +58,10 @@ export class BackupManager {
     const backupPath = normalizePath(`${dirPath}/${file.name}`);
 
     const adapter = this.app.vault.adapter;
+    if (await adapter.exists(backupPath)) {
+      return label;
+    }
+
     if (!(await adapter.exists(root))) {
       await adapter.mkdir(root);
     }
@@ -86,6 +90,10 @@ export class BackupManager {
     const label = this.getBackupFolderLabel(file);
     const dirPath = normalizePath(`${root}/${label}`);
     const backupPath = normalizePath(`${dirPath}/${file.name}`);
+
+    if (await adapter.exists(backupPath)) {
+      return label;
+    }
 
     if (!(await adapter.exists(root))) {
       await adapter.mkdir(root);

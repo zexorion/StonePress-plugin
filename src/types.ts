@@ -37,13 +37,51 @@ export interface StonePressSettings {
   backupFolder: string;
   skipIfAlreadyBackedUp: boolean;
   skipIfLarger: boolean;
+  trackCompressionHistory: boolean;
   excludeFolders: string[];
+}
+
+export interface CompressionHistoryEntry {
+  hash: string;
+  size: number;
+  mtime: number;
+  originalBytes: number;
+  compressedAt: string;
+  preset: string;
+  count: number;
+}
+
+export interface CompressionHistoryIndex {
+  version: 1;
+  entries: Record<string, CompressionHistoryEntry>;
+}
+
+export type CompressedSource = "history" | "backup";
+
+export interface HistoryLookupResult {
+  alreadyCompressed: boolean;
+  source?: CompressedSource;
+  entry?: CompressionHistoryEntry;
+}
+
+export interface HistoryStats {
+  count: number;
+  bytes: number;
+}
+
+export interface ImportBackupsResult {
+  imported: number;
+  skipped: number;
 }
 
 export interface MediaItem {
   file: TFile;
   type: MediaType;
   size: number;
+  alreadyCompressed?: boolean;
+  historyEntry?: CompressionHistoryEntry;
+  compressedSource?: CompressedSource;
+  forceRecompress?: boolean;
 }
 
 export type CompressionStatus = "compressed" | "skipped" | "failed";
